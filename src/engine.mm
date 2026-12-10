@@ -631,11 +631,11 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
             R.offset = (NSUInteger)((size_t)il * router_elems * sizeof(__fp16));
         }
 
-        // Batched prefill arena (max B = 128)
-        const size_t MAX_B = 128;
+        // Batched prefill arena (max B = 256 tokens -> 2x weight reuse, single-pass up to 256-tok prompts!)
+        const size_t MAX_B = 256;
         e->b_emb        = alloc_shared(e->dev, MAX_B * Q4_HIDDEN * 4);
         e->b_res_hc     = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 4);
-        e->b_xn         = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 4);
+        e->b_xn         = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 2);
         e->b_f16_tmp    = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 2);
         e->b_hc_lo_inj  = alloc_shared(e->dev, MAX_B * (Q4_HC_LOWRANK + Q4_HC_COUNT) * 4);
         e->b_hc_gate    = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 4);
@@ -661,7 +661,7 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
         e->b_top_ids    = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS_PER_TOK * 4);
         e->b_top_w      = alloc_shared(e->dev, MAX_B * (Q4_NUM_EXPERTS_PER_TOK + 1) * 4);
         e->b_moe_inter    = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS_PER_TOK * Q4_MOE_INTER * 2);
-        e->b_moe_slot_out = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS_PER_TOK * Q4_HIDDEN * 4);
+        e->b_moe_slot_out = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS_PER_TOK * Q4_HIDDEN * 2);
         e->b_exp_counts   = alloc_shared(e->dev, Q4_NUM_EXPERTS * 4);
         e->b_exp_toks     = alloc_shared(e->dev, Q4_NUM_EXPERTS * MAX_B * 4);
         e->b_exp_slots    = alloc_shared(e->dev, Q4_NUM_EXPERTS * MAX_B * 4);
@@ -1199,7 +1199,7 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:e->b_exp_toks       offset:0 atIndex:4];
     [enc setBuffer:e->b_exp_slots      offset:0 atIndex:5];
     [enc setBuffer:e->b_moe_inter      offset:0 atIndex:6];
-    [enc dispatchThreadgroups:MTLSizeMake(Q4_MOE_INTER / 4, Q4_NUM_EXPERTS, 1)
+    [enc dispatchThreadgroups:MTLSizeMake(Q4_MOE_INTER / 64, Q4_NUM_EXPERTS, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     // Shared expert SwiGLU -> b_f16_tmp -> Down NAX GEMM
@@ -1220,7 +1220,7 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:e->b_exp_toks       offset:0 atIndex:3];
     [enc setBuffer:e->b_exp_slots      offset:0 atIndex:4];
     [enc setBuffer:e->b_moe_slot_out   offset:0 atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 4, Q4_NUM_EXPERTS, 1)
+    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 64, Q4_NUM_EXPERTS, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     [enc setComputePipelineState:e->pso_moe_red_sh];
@@ -1246,7 +1246,7 @@ const float *q4_engine_prefill(q4_engine_t *e,
         int done = 0;
         while (done < n_tokens) {
             int B = n_tokens - done;
-            if (B > 128) B = 128;
+            if (B > 256) B = 256;
             uint32_t cur_pos = (uint32_t)(start_pos + done);
             int32_t c_prev1 = (done >= 1) ? tokens[done - 1] : prev1;
             int32_t c_prev2 = (done >= 2) ? tokens[done - 2] : ((done == 1) ? prev1 : prev2);
@@ -1763,7 +1763,7 @@ void q4_engine_profile(q4_engine_t *e) {
                 [enc setBuffer:L.ffn_up_exps.buf offset:L.ffn_up_exps.offset atIndex:2]; [enc setBuffer:e->b_exp_counts offset:0 atIndex:3];
                 [enc setBuffer:e->b_exp_toks offset:0 atIndex:4]; [enc setBuffer:e->b_exp_slots offset:0 atIndex:5];
                 [enc setBuffer:e->b_moe_inter offset:0 atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(Q4_MOE_INTER / 4, Q4_NUM_EXPERTS, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(Q4_MOE_INTER / 64, Q4_NUM_EXPERTS, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 uint32_t sh_n = B * Q4_SHARED_INTER_SIZE;
                 [enc setComputePipelineState:e->pso_swiglu_f16];
                 [enc setBuffer:e->b_sh_gate offset:0 atIndex:0]; [enc setBuffer:e->b_sh_up offset:0 atIndex:1];
@@ -1780,7 +1780,7 @@ void q4_engine_profile(q4_engine_t *e) {
                 [enc setBuffer:e->b_moe_inter offset:0 atIndex:0]; [enc setBuffer:L.ffn_down_exps.buf offset:L.ffn_down_exps.offset atIndex:1];
                 [enc setBuffer:e->b_exp_counts offset:0 atIndex:2]; [enc setBuffer:e->b_exp_toks offset:0 atIndex:3];
                 [enc setBuffer:e->b_exp_slots offset:0 atIndex:4]; [enc setBuffer:e->b_moe_slot_out offset:0 atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 4, Q4_NUM_EXPERTS, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 64, Q4_NUM_EXPERTS, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 [enc setComputePipelineState:e->pso_moe_red_sh];
                 [enc setBuffer:e->b_moe_slot_out offset:0 atIndex:0]; [enc setBuffer:e->b_sh_out offset:0 atIndex:1];
                 [enc setBuffer:e->b_top_w offset:0 atIndex:2]; [enc setBuffer:e->b_block_out offset:0 atIndex:3];

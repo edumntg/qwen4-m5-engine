@@ -477,6 +477,86 @@ int main() {
             printf("[%s] moe_fused (Q2_G128 + Q4_0 SRAM): inter_diff=%.6f out_diff=%.6f\n",
                    (di < 1e-4f && do_ < 1e-4f) ? "PASS" : "FAIL", di, do_);
             if (di >= 1e-4f || do_ >= 1e-4f) return 1;
+
+            // Test 3B: M5 NAX 32x64x32 Expert-Grouped MoE (moe_grouped_gate_up_swiglu + moe_grouped_down)
+            {
+                const uint32_t B = 6;
+                id<MTLBuffer> bXh   = [dev newBufferWithLength:B*2048*2 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bCnt  = [dev newBufferWithLength:NEXP*4   options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bTok  = [dev newBufferWithLength:NEXP*256*4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bSlot = [dev newBufferWithLength:NEXP*256*4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bIntH = [dev newBufferWithLength:B*8*512*2  options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bSOut = [dev newBufferWithLength:B*8*2048*2 options:MTLResourceStorageModeShared];
+                memset(bCnt.contents, 0, NEXP*4);
+                memset(bIntH.contents, 0, B*8*512*2);
+                memset(bSOut.contents, 0, B*8*2048*2);
+
+                __fp16 *xh = (__fp16 *)bXh.contents;
+                for (uint32_t i = 0; i < B * 2048; ++i) xh[i] = (__fp16)(randf() * 0.5f);
+                uint32_t *cnt = (uint32_t *)bCnt.contents;
+                uint32_t *toks = (uint32_t *)bTok.contents;
+                uint32_t *slots = (uint32_t *)bSlot.contents;
+                uint32_t route_e[B][8];
+                for (uint32_t b = 0; b < B; ++b) {
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        uint32_t eid = (b * 3 + k) % NEXP;
+                        route_e[b][k] = eid;
+                        uint32_t idx = cnt[eid]++;
+                        toks[eid * 256 + idx] = b;
+                        slots[eid * 256 + idx] = k;
+                    }
+                }
+
+                float *int_ref = (float *)calloc(B * 8 * 512, 4);
+                float *sout_ref = (float *)calloc(B * 8 * 2048, 4);
+                for (uint32_t b = 0; b < B; ++b) {
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        uint32_t eid = route_e[b][k];
+                        for (int r = 0; r < 512; ++r) {
+                            dequant_q2_g128((m5_block_q2_g128 *)((uint8_t *)bWge.contents + ((size_t)eid*512+r)*16*36), row_dq, 2048);
+                            float g = 0; for (int j = 0; j < 2048; ++j) g += row_dq[j] * (float)xh[b*2048 + j];
+                            dequant_q2_g128((m5_block_q2_g128 *)((uint8_t *)bWue.contents + ((size_t)eid*512+r)*16*36), row_dq, 2048);
+                            float u = 0; for (int j = 0; j < 2048; ++j) u += row_dq[j] * (float)xh[b*2048 + j];
+                            int_ref[(b*8+k)*512 + r] = (float)(__fp16)(ref_silu(g) * u);
+                        }
+                        for (int r = 0; r < 2048; ++r) {
+                            dequant_q2_g128((m5_block_q2_g128 *)((uint8_t *)bWde.contents + ((size_t)eid*2048+r)*4*36), row_dq, 512);
+                            float d = 0; for (int j = 0; j < 512; ++j) d += row_dq[j] * int_ref[(b*8+k)*512 + j];
+                            sout_ref[(b*8+k)*2048 + r] = d;
+                        }
+                    }
+                }
+
+                id<MTLComputePipelineState> pgu = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_grouped_gate_up_swiglu"] error:&err];
+                id<MTLComputePipelineState> pdn = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_grouped_down"] error:&err];
+                id<MTLCommandBuffer> cb2 = [q commandBuffer];
+                id<MTLComputeCommandEncoder> e2 = [cb2 computeCommandEncoder];
+                [e2 setComputePipelineState:pgu];
+                [e2 setBuffer:bXh offset:0 atIndex:0]; [e2 setBuffer:bWge offset:0 atIndex:1];
+                [e2 setBuffer:bWue offset:0 atIndex:2]; [e2 setBuffer:bCnt offset:0 atIndex:3];
+                [e2 setBuffer:bTok offset:0 atIndex:4]; [e2 setBuffer:bSlot offset:0 atIndex:5];
+                [e2 setBuffer:bIntH offset:0 atIndex:6];
+                [e2 dispatchThreadgroups:MTLSizeMake(512/64, NEXP, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e2 setComputePipelineState:pdn];
+                [e2 setBuffer:bIntH offset:0 atIndex:0]; [e2 setBuffer:bWde offset:0 atIndex:1];
+                [e2 setBuffer:bCnt offset:0 atIndex:2]; [e2 setBuffer:bTok offset:0 atIndex:3];
+                [e2 setBuffer:bSlot offset:0 atIndex:4]; [e2 setBuffer:bSOut offset:0 atIndex:5];
+                [e2 dispatchThreadgroups:MTLSizeMake(2048/64, NEXP, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e2 endEncoding]; [cb2 commit]; [cb2 waitUntilCompleted];
+
+                float *int_gpu = (float *)malloc(B * 8 * 512 * 4);
+                float *sout_gpu = (float *)malloc(B * 8 * 2048 * 4);
+                const __fp16 *ih = (const __fp16 *)bIntH.contents;
+                const __fp16 *sh = (const __fp16 *)bSOut.contents;
+                for (uint32_t i = 0; i < B * 8 * 512; ++i) int_gpu[i] = (float)ih[i];
+                for (uint32_t i = 0; i < B * 8 * 2048; ++i) sout_gpu[i] = (float)sh[i];
+                float dgu = max_abs_diff(int_gpu, int_ref, B * 8 * 512);
+                float ddn = max_abs_diff(sout_gpu, sout_ref, B * 8 * 2048);
+                printf("[%s] moe_grouped_nax (32x64x32 M5 NAX Q2_G128): inter_diff=%.6f down_diff=%.6f\n",
+                       (dgu < 1e-2f && ddn < 1e-2f) ? "PASS" : "FAIL", dgu, ddn);
+                free(int_gpu); free(sout_gpu); free(int_ref); free(sout_ref);
+                if (dgu >= 1e-2f || ddn >= 1e-2f) return 1;
+            }
         }
 
         // --------------------------------------------------------------------
