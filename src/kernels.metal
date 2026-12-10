@@ -1,0 +1,1065 @@
+// src/kernels.metal
+// Bare-metal Metal 4 (MSL 4.0) kernels for Qwen4-35B-A3B (+ 20B Engram) on Apple M5.
+// Targets Apple GPU Family 10 (M5) with Metal 4 Neural Accelerators (mpp::tensor_ops)
+// and 32 KB on-chip threadgroup SRAM fusion.
+
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+// ============================================================================
+// Constants matching src/m5_format.h
+// ============================================================================
+constant uint Q4_HIDDEN       = 2048;
+constant uint Q4_HC           = 4;
+constant uint Q4_HC_DIM       = 8192;
+constant uint Q4_HC_LR        = 256;
+constant uint Q4_MOE_INTER    = 512;
+constant uint Q4_NUM_EXPERTS  = 256;
+constant uint Q4_TOP_K        = 8;
+constant uint Q4_GDN_K_HEADS  = 16;
+constant uint Q4_GDN_V_HEADS  = 32;
+constant uint Q4_GDN_HDIM     = 128;
+constant uint Q4_GDN_CONV_DIM = 8192;
+constant uint Q4_QSA_Q_HEADS  = 16;
+constant uint Q4_QSA_KV_HEADS = 2;
+constant uint Q4_QSA_HDIM     = 256;
+constant uint Q4_QSA_ROPE_DIM = 64;
+constant uint Q4_QSA_IDX_H    = 4;
+constant uint Q4_QSA_IDX_HDIM = 128;
+constant uint Q4_QSA_BUDGET   = 2048;
+constant float Q4_RMS_EPS     = 1e-6f;
+constant float Q4_ROPE_THETA  = 10000000.0f;
+
+// Packed quantization block structs (byte-identical to src/m5_format.h)
+struct block_q8_0 {
+    half   d;
+    int8_t qs[32];
+}; // 34 bytes / 32 weights
+
+struct block_q4_0 {
+    half    d;
+    uint8_t qs[16];
+}; // 18 bytes / 32 weights
+
+struct block_q2_g128 {
+    half    d;
+    half    m;
+    uint8_t qs[32];
+}; // 36 bytes / 128 weights
+
+// ============================================================================
+// Fast inline math helpers
+// ============================================================================
+inline float fast_sigmoid(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+inline float fast_silu(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+inline float fast_softplus(float x) {
+    return (x > 20.0f) ? x : log(1.0f + exp(x));
+}
+
+// ============================================================================
+// 1. High-Throughput Quantized GEMV Kernels (Decode: T = 1)
+//    Each simdgroup (32 lanes) computes 1 output row; 4 simdgroups / threadgroup
+// ============================================================================
+
+// Q8_0 GEMV: y[N] = W[N, K] * x[K]
+kernel void gemv_q8_0(
+    device const uint8_t *W     [[buffer(0)]],
+    device const float   *x     [[buffer(1)]],
+    device float         *y     [[buffer(2)]],
+    constant uint        &K     [[buffer(3)]],
+    constant uint        &N     [[buffer(4)]],
+    constant float       &scale [[buffer(5)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint simd_lane              [[thread_index_in_simdgroup]],
+    uint simd_id                [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid * 4 + simd_id;
+    if (row >= N) return;
+
+    uint nb = K >> 5; // K / 32
+    device const block_q8_0 *wrow = (device const block_q8_0 *)(W + (ulong)row * (ulong)nb * 34UL);
+
+    float acc = 0.0f;
+    for (uint b = simd_lane; b < nb; b += 32) {
+        device const block_q8_0 *blk = &wrow[b];
+        float d = float(blk->d);
+        device const float *xb = x + (b << 5);
+        float sum = 0.0f;
+        for (uint j = 0; j < 32; j += 4) {
+            sum = fma(float(blk->qs[j + 0]), xb[j + 0], sum);
+            sum = fma(float(blk->qs[j + 1]), xb[j + 1], sum);
+            sum = fma(float(blk->qs[j + 2]), xb[j + 2], sum);
+            sum = fma(float(blk->qs[j + 3]), xb[j + 3], sum);
+        }
+        acc = fma(d, sum, acc);
+    }
+    acc = simd_sum(acc);
+    if (simd_lane == 0) {
+        y[row] = acc * scale;
+    }
+}
+
+// Q4_0 GEMV: y[N] = W[N, K] * x[K] (uses factored scale: d * (sum(q*x) - 8*sum(x)))
+kernel void gemv_q4_0(
+    device const uint8_t *W     [[buffer(0)]],
+    device const float   *x     [[buffer(1)]],
+    device float         *y     [[buffer(2)]],
+    constant uint        &K     [[buffer(3)]],
+    constant uint        &N     [[buffer(4)]],
+    constant float       &scale [[buffer(5)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint simd_lane              [[thread_index_in_simdgroup]],
+    uint simd_id                [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid * 4 + simd_id;
+    if (row >= N) return;
+
+    uint nb = K >> 5;
+    device const block_q4_0 *wrow = (device const block_q4_0 *)(W + (ulong)row * (ulong)nb * 18UL);
+
+    float acc = 0.0f;
+    for (uint b = simd_lane; b < nb; b += 32) {
+        device const block_q4_0 *blk = &wrow[b];
+        float d = float(blk->d);
+        device const float *xb = x + (b << 5);
+        float sqx = 0.0f;
+        float sx  = 0.0f;
+        for (uint j = 0; j < 16; ++j) {
+            uint8_t q = blk->qs[j];
+            float x0 = xb[j];
+            float x1 = xb[j + 16];
+            sqx = fma(float(q & 0x0Fu), x0, sqx);
+            sqx = fma(float(q >> 4),    x1, sqx);
+            sx += x0 + x1;
+        }
+        acc = fma(d, sqx - 8.0f * sx, acc);
+    }
+    acc = simd_sum(acc);
+    if (simd_lane == 0) {
+        y[row] = acc * scale;
+    }
+}
+
+// Batched Q4_0 GEMM using M5 GPU Neural Accelerators (mpp::tensor_ops::matmul2d) for Prefill (T >= 16)
+// Computes Y[M, N] = X[M, K] * W[N, K]^T by dequantizing 32x32 tiles of W into threadgroup SRAM
+// and dispatching directly to M5's per-core Neural Accelerators via mpp::tensor_ops::matmul2d.
+kernel void gemm_q4_0_nax(
+    device const uint8_t *W [[buffer(0)]],
+    device const half    *X [[buffer(1)]],
+    device float         *Y [[buffer(2)]],
+    constant uint        &M [[buffer(3)]],
+    constant uint        &N [[buffer(4)]],
+    constant uint        &K [[buffer(5)]],
+    uint2 tgid              [[threadgroup_position_in_grid]],
+    uint  tid               [[thread_index_in_threadgroup]])
+{
+    // Each threadgroup (128 threads = 4 simdgroups) computes a 32x32 output tile of Y[M, N]
+    uint row_m = tgid.y * 32;
+    uint col_n = tgid.x * 32;
+    if (row_m >= M || col_n >= N) return;
+
+    threadgroup half tg_A[32 * 32]; // X tile: [32, 32] (rows M, cols K)
+    threadgroup half tg_B[32 * 32]; // W tile transposed: [32, 32] (rows K, cols N)
+    threadgroup float tg_C[32 * 32];
+
+    for (uint idx = tid; idx < 1024; idx += 128) tg_C[idx] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint nb_k = K >> 5;
+    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, false, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(tg_A, dextents<int, 2>(32, 32));
+    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(tg_B, dextents<int, 2>(32, 32));
+    auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(tg_C, dextents<int, 2>(32, 32));
+
+    for (uint kb = 0; kb < nb_k; ++kb) {
+        // Load X tile [32, 32]
+        for (uint idx = tid; idx < 1024; idx += 128) {
+            uint lm = idx >> 5;
+            uint lk = idx & 31;
+            uint gm = row_m + lm;
+            tg_A[idx] = (gm < M) ? X[gm * K + kb * 32 + lk] : half(0.0h);
+        }
+        // Dequantize W tile [32 rows of N, 32 elems of K] transposed into tg_B[lk * 32 + ln]
+        for (uint idx = tid; idx < 512; idx += 128) {
+            uint ln = idx >> 4; // 0..31 (N)
+            uint j  = idx & 15; // 0..15 (half of 32)
+            uint gn = col_n + ln;
+            if (gn < N) {
+                device const block_q4_0 *blk =
+                    (device const block_q4_0 *)(W + ((ulong)gn * (ulong)nb_k + (ulong)kb) * 18UL);
+                float d = float(blk->d);
+                uint8_t q = blk->qs[j];
+                tg_B[j * 32 + ln]        = half(d * (float(q & 0x0Fu) - 8.0f));
+                tg_B[(j + 16) * 32 + ln] = half(d * (float(q >> 4)    - 8.0f));
+            } else {
+                tg_B[j * 32 + ln]        = half(0.0h);
+                tg_B[(j + 16) * 32 + ln] = half(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Execute 32x32x32 GEMM on M5 GPU Neural Accelerator!
+        op.run(tA, tB, tC);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint idx = tid; idx < 1024; idx += 128) {
+        uint lm = idx >> 5;
+        uint ln = idx & 31;
+        uint gm = row_m + lm;
+        uint gn = col_n + ln;
+        if (gm < M && gn < N) {
+            Y[gm * N + gn] = tg_C[idx];
+        }
+    }
+}
+
+// ============================================================================
+// 2. Hyper-Connections Kernels (hc = 4, hc_dim = 8192, hc_lr = 256)
+// ============================================================================
+
+// Grouped RMSNorm over 4 independent HC streams: xn[c, j] = rms_norm(x[c, :]) * w[c, j]
+// Dispatch: 4 threadgroups x 256 threads
+kernel void hc_grouped_rmsnorm(
+    device const float *x  [[buffer(0)]],
+    device const float *w  [[buffer(1)]],
+    device float       *xn [[buffer(2)]],
+    uint tgid              [[threadgroup_position_in_grid]],
+    uint tid               [[thread_index_in_threadgroup]],
+    uint simd_lane         [[thread_index_in_simdgroup]],
+    uint simd_id           [[simdgroup_index_in_threadgroup]])
+{
+    uint c = tgid; // 0..3
+    uint base = c * Q4_HIDDEN;
+    float ss = 0.0f;
+    for (uint j = tid; j < Q4_HIDDEN; j += 256) {
+        float v = x[base + j];
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    threadgroup float tg_ss[8];
+    if (simd_lane == 0) tg_ss[simd_id] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = 0.0f;
+    if (tid == 0) {
+        for (uint i = 0; i < 8; ++i) total += tg_ss[i];
+        tg_ss[0] = rsqrt(total / float(Q4_HIDDEN) + Q4_RMS_EPS);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = tg_ss[0];
+
+    for (uint j = tid; j < Q4_HIDDEN; j += 256) {
+        xn[base + j] = x[base + j] * inv * w[base + j];
+    }
+}
+
+// SiLU in-place on lo[256] (already scaled by 1/4 during gemv)
+kernel void hc_silu_256(
+    device float *lo [[buffer(0)]],
+    uint tid         [[thread_position_in_grid]])
+{
+    if (tid < Q4_HC_LR) {
+        lo[tid] = fast_silu(lo[tid]);
+    }
+}
+
+// Collapse gated 4 HC streams into mixed[2048]:
+// mixed[j] = 0.25 * sum_{c=0..3} xn[c*2048 + j] * sigmoid(gate[c*2048 + j])
+kernel void hc_gate_collapse(
+    device const float *xn    [[buffer(0)]],
+    device const float *gate  [[buffer(1)]],
+    device float       *mixed [[buffer(2)]],
+    uint j                    [[thread_position_in_grid]])
+{
+    if (j >= Q4_HIDDEN) return;
+    float acc = 0.0f;
+    for (uint c = 0; c < Q4_HC; ++c) {
+        uint idx = c * Q4_HIDDEN + j;
+        acc = fma(xn[idx], fast_sigmoid(gate[idx]), acc);
+    }
+    mixed[j] = acc * 0.25f;
+}
+
+// Scatter block_out[2048] back into all 4 HC residual streams:
+// res_hc[c, j] += (2.0 * sigmoid(inject[c])) * block_out[j]
+kernel void hc_combine(
+    device float       *res_hc    [[buffer(0)]],
+    device const float *block_out [[buffer(1)]],
+    device const float *inject    [[buffer(2)]],
+    uint j                        [[thread_position_in_grid]])
+{
+    if (j >= Q4_HIDDEN) return;
+    float bo = block_out[j];
+    for (uint c = 0; c < Q4_HC; ++c) {
+        float w = 2.0f * fast_sigmoid(inject[c]);
+        res_hc[c * Q4_HIDDEN + j] = fma(w, bo, res_hc[c * Q4_HIDDEN + j]);
+    }
+}
+
+// ============================================================================
+// 3. Layer-1 Engram / PLE Fused Kernels
+// ============================================================================
+
+// Fuses grouped RMSNorm(key), grouped RMSNorm(hidden), per-stream dot product,
+// signed-sqrt sigmoid gate, broadcast gated value, and grouped RMSNorm(gated) for conv1d.
+// Dispatch: 4 threadgroups (one per HC stream) x 256 threads
+kernel void ple_gate_and_norm(
+    device const float *ple_key    [[buffer(0)]], // [8192]
+    device const float *ple_value  [[buffer(1)]], // [2048]
+    device const float *res_hc     [[buffer(2)]], // [8192]
+    device const float *norm_key   [[buffer(3)]], // [8192]
+    device const float *norm_query [[buffer(4)]], // [8192]
+    device const float *norm_conv  [[buffer(5)]], // [8192]
+    device float       *gated_out  [[buffer(6)]], // [8192]
+    device float       *normed_out [[buffer(7)]], // [8192]
+    uint tgid                      [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    uint c = tgid;
+    uint base = c * Q4_HIDDEN;
+
+    // 1. RMS of key[c] and hidden[c]
+    float ss_k = 0.0f, ss_q = 0.0f;
+    for (uint j = tid; j < Q4_HIDDEN; j += 256) {
+        float kv = ple_key[base + j];
+        float qv = res_hc[base + j];
+        ss_k = fma(kv, kv, ss_k);
+        ss_q = fma(qv, qv, ss_q);
+    }
+    ss_k = simd_sum(ss_k);
+    ss_q = simd_sum(ss_q);
+    threadgroup float tg_k[8], tg_q[8], tg_s[8];
+    if (simd_lane == 0) { tg_k[simd_id] = ss_k; tg_q[simd_id] = ss_q; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        float tk = 0.0f, tq = 0.0f;
+        for (uint i = 0; i < 8; ++i) { tk += tg_k[i]; tq += tg_q[i]; }
+        tg_k[0] = rsqrt(tk / float(Q4_HIDDEN) + Q4_RMS_EPS);
+        tg_q[0] = rsqrt(tq / float(Q4_HIDDEN) + Q4_RMS_EPS);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_k = tg_k[0];
+    float inv_q = tg_q[0];
+
+    // 2. Per-stream dot product s = sum(k_norm * q_norm) / sqrt(2048)
+    float dot = 0.0f;
+    for (uint j = tid; j < Q4_HIDDEN; j += 256) {
+        float kn = ple_key[base + j] * inv_k * norm_key[base + j];
+        float qn = res_hc[base + j]  * inv_q * norm_query[base + j];
+        dot = fma(kn, qn, dot);
+    }
+    dot = simd_sum(dot);
+    if (simd_lane == 0) tg_s[simd_id] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        float s = 0.0f;
+        for (uint i = 0; i < 8; ++i) s += tg_s[i];
+        s *= rsqrt(float(Q4_HIDDEN));
+        float mag = sqrt(max(abs(s), 1e-6f));
+        float sgn = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+        tg_s[0] = fast_sigmoid(sgn * mag);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gate = tg_s[0];
+
+    // 3. gated = value * gate, plus RMS of gated for conv norm
+    float ss_g = 0.0f;
+    for (uint j = tid; j < Q4_HIDDEN; j += 256) {
+        float g = ple_value[j] * gate;
+        gated_out[base + j] = g;
+        ss_g = fma(g, g, ss_g);
+    }
+    ss_g = simd_sum(ss_g);
+    if (simd_lane == 0) tg_k[simd_id] = ss_g;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        float tg = 0.0f;
+        for (uint i = 0; i < 8; ++i) tg += tg_k[i];
+        tg_k[0] = rsqrt(tg / float(Q4_HIDDEN) + Q4_RMS_EPS);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_g = tg_k[0];
+
+    for (uint j = tid; j < Q4_HIDDEN; j += 256) {
+        normed_out[base + j] = gated_out[base + j] * inv_g * norm_conv[base + j];
+    }
+}
+
+// Dilated causal depthwise conv1d (kernel=4, dilation=3, hist=9) + SiLU + residual add into res_hc
+// ple_conv_state layout: [9, 8192] (row 0 = oldest t-9, row 8 = t-1)
+// ple_conv1d weight layout: [8192, 4] (gguf shape [4, 8192] -> channel c has taps w[c*4 + 0..3])
+kernel void ple_dilated_conv_add(
+    device const float *normed     [[buffer(0)]], // [8192]
+    device const float *gated      [[buffer(1)]], // [8192]
+    device const float *conv_w     [[buffer(2)]], // [8192 * 4]
+    device float       *conv_state [[buffer(3)]], // [9 * 8192]
+    device float       *res_hc     [[buffer(4)]], // [8192]
+    uint ch                        [[thread_position_in_grid]])
+{
+    if (ch >= Q4_HC_DIM) return;
+
+    // Taps at offsets t-9 (hist[0]), t-6 (hist[3]), t-3 (hist[6]), t (cur)
+    float x0 = conv_state[0 * Q4_HC_DIM + ch];
+    float x1 = conv_state[3 * Q4_HC_DIM + ch];
+    float x2 = conv_state[6 * Q4_HC_DIM + ch];
+    float x3 = normed[ch];
+
+    device const float *w = conv_w + ch * 4;
+    float y = fma(w[0], x0, fma(w[1], x1, fma(w[2], x2, w[3] * x3)));
+    float conv_out = fast_silu(y);
+
+    // Shift history left by 1 and append x3 at row 8
+    for (uint r = 0; r < 8; ++r) {
+        conv_state[r * Q4_HC_DIM + ch] = conv_state[(r + 1) * Q4_HC_DIM + ch];
+    }
+    conv_state[8 * Q4_HC_DIM + ch] = x3;
+
+    res_hc[ch] += gated[ch] + conv_out;
+}
+
+// ============================================================================
+// 4. Custom Fused Gated DeltaNet Kernels (30 layers — Trick #2)
+// ============================================================================
+
+// Step A: Update causal conv1d state [3, 8192], compute depthwise conv (kernel=4) + SiLU
+kernel void gdn_conv1d_silu(
+    device const float *qkv_in     [[buffer(0)]], // [8192] (first 8192 of qkvz)
+    device const float *conv_w     [[buffer(1)]], // [8192 * 4]
+    device float       *conv_state [[buffer(2)]], // [3 * 8192]
+    device float       *qkv_out    [[buffer(3)]], // [8192]
+    uint ch                        [[thread_position_in_grid]])
+{
+    if (ch >= Q4_GDN_CONV_DIM) return;
+    float x0 = conv_state[0 * Q4_GDN_CONV_DIM + ch];
+    float x1 = conv_state[1 * Q4_GDN_CONV_DIM + ch];
+    float x2 = conv_state[2 * Q4_GDN_CONV_DIM + ch];
+    float x3 = qkv_in[ch];
+
+    device const float *w = conv_w + ch * 4;
+    float y = fma(w[0], x0, fma(w[1], x1, fma(w[2], x2, w[3] * x3)));
+    qkv_out[ch] = fast_silu(y);
+
+    conv_state[0 * Q4_GDN_CONV_DIM + ch] = x1;
+    conv_state[1 * Q4_GDN_CONV_DIM + ch] = x2;
+    conv_state[2 * Q4_GDN_CONV_DIM + ch] = x3;
+}
+
+// Step B: Fused Gated DeltaNet Core Recurrence + L2-Norm + Sigmoid-Gated RMSNorm
+// Dispatch: 32 threadgroups (one per V-head) x 128 threads (one per dv in 0..127)
+// Keeps q[128], k[128], and output o[128] in threadgroup SRAM; state S[hv, dk, dv] is
+// accessed with 100% coalesced 512-byte cache-line strides across all 128 threads!
+kernel void gdn_delta_rule_fused(
+    device const float *qkv_conv [[buffer(0)]], // [q(2048) | k(2048) | v(4096)]
+    device const float *z_in     [[buffer(1)]], // [4096] (at qkvz + 8192)
+    device const float *ba_in    [[buffer(2)]], // [beta(32) | alpha(32)]
+    device const float *ssm_dt   [[buffer(3)]], // [32]
+    device const float *ssm_a    [[buffer(4)]], // [32] (already -exp(A_log))
+    device const float *ssm_norm [[buffer(5)]], // [128]
+    device float       *S_all    [[buffer(6)]], // [32, 128, 128] FP32 recurrent state
+    device float       *out_4096 [[buffer(7)]], // [4096]
+    uint hv                      [[threadgroup_position_in_grid]],
+    uint dv                      [[thread_index_in_threadgroup]],
+    uint simd_lane               [[thread_index_in_simdgroup]],
+    uint simd_id                 [[simdgroup_index_in_threadgroup]])
+{
+    uint hk = hv >> 1; // 16 QK heads repeat-interleaved 2:1 to 32 V heads
+
+    // Load q and k for head hk, compute L2 norm in threadgroup SRAM
+    threadgroup float s_q[128];
+    threadgroup float s_k[128];
+    threadgroup float tg_red[4];
+
+    float qv = qkv_conv[hk * 128 + dv];
+    float kv = qkv_conv[2048 + hk * 128 + dv];
+    float vv = qkv_conv[4096 + hv * 128 + dv];
+
+    float q2 = simd_sum(qv * qv);
+    float k2 = simd_sum(kv * kv);
+    if (simd_lane == 0) tg_red[simd_id] = q2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = rsqrt((tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3]) + Q4_RMS_EPS) * rsqrt(128.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_lane == 0) tg_red[simd_id] = k2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_k = rsqrt((tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3]) + Q4_RMS_EPS);
+
+    s_q[dv] = qv * inv_q;
+    s_k[dv] = kv * inv_k;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Decay & beta scalars for head hv
+    float beta  = fast_sigmoid(ba_in[hv]);
+    float alpha = ba_in[32 + hv] + ssm_dt[hv];
+    float decay = exp(fast_softplus(alpha) * ssm_a[hv]);
+
+    device float *S = S_all + hv * (128 * 128);
+
+    // Pass 1 (read-only): compute v_pred[dv] = sum_dk (S[dk, dv] * decay) * k[dk]
+    float v_pred = 0.0f;
+    for (uint dk = 0; dk < 128; ++dk) {
+        v_pred = fma(S[dk * 128 + dv], s_k[dk], v_pred);
+    }
+    v_pred *= decay;
+
+    float delta = beta * (vv - v_pred);
+
+    // Pass 2 (L1/L2 hit): S_new = S * decay + k[dk] * delta; o[dv] = sum_dk S_new * q[dk]
+    float o = 0.0f;
+    for (uint dk = 0; dk < 128; ++dk) {
+        float s_new = fma(S[dk * 128 + dv], decay, s_k[dk] * delta);
+        S[dk * 128 + dv] = s_new;
+        o = fma(s_new, s_q[dk], o);
+    }
+
+    // Fused Sigmoid-Gated RMSNorm per V-head (Qwen4 uses sigmoid(z), not silu!)
+    float o2 = simd_sum(o * o);
+    if (simd_lane == 0) tg_red[simd_id] = o2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_o = rsqrt((tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3]) / 128.0f + Q4_RMS_EPS);
+
+    float z = z_in[hv * 128 + dv];
+    out_4096[hv * 128 + dv] = o * inv_o * ssm_norm[dv] * fast_sigmoid(z);
+}
+
+// ============================================================================
+// 5. QSA Sparse Attention + MQA 4-Token Block Indexer Kernels (10 layers)
+// ============================================================================
+
+// De-interleave Q|gate, apply head RMSNorm (256) + partial split-half RoPE (first 64 dims),
+// write K & V into FP16 KV cache at position `pos`.
+// Dispatch: 18 threadgroups (0..15 = Q heads, 16..17 = K/V heads) x 256 threads
+kernel void qsa_qk_norm_rope_store(
+    device const float *q_full    [[buffer(0)]], // [16 * 512] interleaved [q(256) | gate(256)]
+    device const float *k_in      [[buffer(1)]], // [2 * 256]
+    device const float *v_in      [[buffer(2)]], // [2 * 256]
+    device const float *q_norm_w  [[buffer(3)]], // [256]
+    device const float *k_norm_w  [[buffer(4)]], // [256]
+    device float       *q_out     [[buffer(5)]], // [16 * 256]
+    device float       *gate_out  [[buffer(6)]], // [16 * 256]
+    device half        *k_cache   [[buffer(7)]], // [max_ctx, 2, 256]
+    device half        *v_cache   [[buffer(8)]], // [max_ctx, 2, 256]
+    constant uint      &pos       [[buffer(9)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint d                        [[thread_index_in_threadgroup]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float tg_buf[256];
+    threadgroup float tg_red[8];
+
+    if (tgid < Q4_QSA_Q_HEADS) {
+        uint h = tgid;
+        float qv = q_full[h * 512 + d];
+        gate_out[h * 256 + d] = q_full[h * 512 + 256 + d];
+
+        float s2 = simd_sum(qv * qv);
+        if (simd_lane == 0) tg_red[simd_id] = s2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (uint i = 0; i < 8; ++i) tot += tg_red[i];
+        float inv = rsqrt(tot / 256.0f + Q4_RMS_EPS);
+
+        tg_buf[d] = qv * inv * q_norm_w[d];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float val = tg_buf[d];
+        if (d < Q4_QSA_ROPE_DIM) {
+            uint half_r = Q4_QSA_ROPE_DIM >> 1; // 32
+            uint pair   = d & 31;
+            float inv_freq = pow(Q4_ROPE_THETA, -float(2 * pair) / float(Q4_QSA_ROPE_DIM));
+            float ang = float(pos) * inv_freq;
+            float c = cos(ang), s = sin(ang);
+            float x0 = tg_buf[pair];
+            float x1 = tg_buf[pair + half_r];
+            val = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+        }
+        q_out[h * 256 + d] = val;
+    } else {
+        uint hk = tgid - Q4_QSA_Q_HEADS; // 0 or 1
+        float kv = k_in[hk * 256 + d];
+        v_cache[(ulong)pos * 512UL + hk * 256 + d] = half(v_in[hk * 256 + d]);
+
+        float s2 = simd_sum(kv * kv);
+        if (simd_lane == 0) tg_red[simd_id] = s2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (uint i = 0; i < 8; ++i) tot += tg_red[i];
+        float inv = rsqrt(tot / 256.0f + Q4_RMS_EPS);
+
+        tg_buf[d] = kv * inv * k_norm_w[d];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float val = tg_buf[d];
+        if (d < Q4_QSA_ROPE_DIM) {
+            uint half_r = Q4_QSA_ROPE_DIM >> 1;
+            uint pair   = d & 31;
+            float inv_freq = pow(Q4_ROPE_THETA, -float(2 * pair) / float(Q4_QSA_ROPE_DIM));
+            float ang = float(pos) * inv_freq;
+            float c = cos(ang), s = sin(ang);
+            float x0 = tg_buf[pair];
+            float x1 = tg_buf[pair + half_r];
+            val = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+        }
+        k_cache[(ulong)pos * 512UL + hk * 256 + d] = half(val);
+    }
+}
+
+// QSA Indexer key pooling + query norm/RoPE
+// Dispatch: 5 threadgroups (0..3 = idx Q heads, 4 = raw K + block pool) x 128 threads
+kernel void qsa_indexer_update(
+    device const float *idx_q_raw   [[buffer(0)]], // [4 * 128]
+    device const float *idx_k_raw   [[buffer(1)]], // [128]
+    device const float *idx_q_norm  [[buffer(2)]], // [128]
+    device const float *idx_k_norm  [[buffer(3)]], // [128]
+    device float       *idx_q_out   [[buffer(4)]], // [4 * 128]
+    device half        *idx_k_raw_c [[buffer(5)]], // [max_ctx, 128]
+    device half        *idx_k_pool  [[buffer(6)]], // [max_ctx/4, 128]
+    constant uint      &pos         [[buffer(7)]],
+    uint tgid                       [[threadgroup_position_in_grid]],
+    uint d                          [[thread_index_in_threadgroup]],
+    uint simd_lane                  [[thread_index_in_simdgroup]],
+    uint simd_id                    [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float tg_buf[128];
+    threadgroup float tg_red[4];
+
+    if (tgid < Q4_QSA_IDX_H) {
+        uint h = tgid;
+        float qv = idx_q_raw[h * 128 + d];
+        float s2 = simd_sum(qv * qv);
+        if (simd_lane == 0) tg_red[simd_id] = s2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = rsqrt((tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3]) / 128.0f + Q4_RMS_EPS);
+        tg_buf[d] = qv * inv * idx_q_norm[d];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float val = tg_buf[d];
+        if (d < Q4_QSA_ROPE_DIM) {
+            uint half_r = Q4_QSA_ROPE_DIM >> 1;
+            uint pair   = d & 31;
+            float inv_freq = pow(Q4_ROPE_THETA, -float(2 * pair) / float(Q4_QSA_ROPE_DIM));
+            float ang = float(pos) * inv_freq;
+            float c = cos(ang), s = sin(ang);
+            float x0 = tg_buf[pair], x1 = tg_buf[pair + half_r];
+            val = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+        }
+        idx_q_out[h * 128 + d] = val;
+    } else {
+        // Store raw indexer key
+        idx_k_raw_c[(ulong)pos * 128UL + d] = half(idx_k_raw[d]);
+        // Complete a 4-token block every 4th token
+        if (((pos + 1) & 3u) == 0u) {
+            uint blk = pos >> 2;
+            uint base_p = blk << 2;
+            float mean = 0.25f * (float(idx_k_raw_c[(ulong)(base_p + 0) * 128UL + d]) +
+                                  float(idx_k_raw_c[(ulong)(base_p + 1) * 128UL + d]) +
+                                  float(idx_k_raw_c[(ulong)(base_p + 2) * 128UL + d]) +
+                                  idx_k_raw[d]);
+            float s2 = simd_sum(mean * mean);
+            if (simd_lane == 0) tg_red[simd_id] = s2;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = rsqrt((tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3]) / 128.0f + Q4_RMS_EPS);
+            tg_buf[d] = mean * inv * idx_k_norm[d];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float val = tg_buf[d];
+            if (d < Q4_QSA_ROPE_DIM) {
+                uint half_r = Q4_QSA_ROPE_DIM >> 1;
+                uint pair   = d & 31;
+                float inv_freq = pow(Q4_ROPE_THETA, -float(2 * pair) / float(Q4_QSA_ROPE_DIM));
+                float ang = float(base_p) * inv_freq; // rotated to block's first member!
+                float c = cos(ang), s = sin(ang);
+                float x0 = tg_buf[pair], x1 = tg_buf[pair + half_r];
+                val = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+            }
+            idx_k_pool[(ulong)blk * 128UL + d] = half(val);
+        }
+    }
+}
+
+// QSA Indexer block scoring (only needed when n_ctx > 2048)
+kernel void qsa_indexer_score(
+    device const float *idx_q      [[buffer(0)]], // [4 * 128]
+    device const half  *idx_k_pool [[buffer(1)]], // [n_blocks * 128]
+    device float       *scores     [[buffer(2)]], // [n_blocks]
+    constant uint      &n_blocks   [[buffer(3)]],
+    uint b                         [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]])
+{
+    if (b >= n_blocks) return;
+    float total = 0.0f;
+    device const half *kp = idx_k_pool + (ulong)b * 128UL;
+    for (uint h = 0; h < Q4_QSA_IDX_H; ++h) {
+        float dot = 0.0f;
+        for (uint d = simd_lane; d < 128; d += 32) {
+            dot = fma(idx_q[h * 128 + d], float(kp[d]), dot);
+        }
+        dot = simd_sum(dot);
+        total += max(dot, 0.0f);
+    }
+    if (simd_lane == 0) {
+        scores[b] = total * rsqrt(128.0f);
+    }
+}
+
+// Select top-512 causal block indices from scores[n_blocks] on GPU (for n_ctx > 2048)
+// Dispatch: 1 threadgroup x 1 thread (only runs when n_ctx > 2048; fast for typical n_blocks <= 4096)
+kernel void qsa_select_top512(
+    device float *scores     [[buffer(0)]], // [n_blocks] (modified in-place as scratch)
+    device int   *sel_blocks [[buffer(1)]], // [512]
+    constant uint &n_blocks  [[buffer(2)]],
+    uint tid                 [[thread_index_in_threadgroup]])
+{
+    if (tid != 0) return;
+    uint k_sel = min(n_blocks, 512u);
+    for (uint k = 0; k < k_sel; ++k) {
+        float best_s = -1.0f;
+        int   best_b = -1;
+        for (uint b = 0; b < n_blocks; ++b) {
+            if (scores[b] > best_s) {
+                best_s = scores[b];
+                best_b = int(b);
+            }
+        }
+        sel_blocks[k] = best_b;
+        if (best_b >= 0) scores[best_b] = -2.0f;
+    }
+    for (uint k = k_sel; k < 512u; ++k) sel_blocks[k] = -1;
+}
+
+// Online-softmax GQA Attention + Output Sigmoid Gate (16 Q heads, 2 KV heads, head_dim=256)
+// When use_sparse == 0 (n_ctx <= 2048): attends to all tokens 0..n_ctx-1.
+// When use_sparse == 1 (n_ctx > 2048): attends to selected top-512 blocks in sel_blocks[512] + tail.
+// Dispatch: 16 threadgroups (one per Q head) x 256 threads
+kernel void qsa_attention_gated(
+    device const float *q_in       [[buffer(0)]], // [16 * 256]
+    device const float *gate_in    [[buffer(1)]], // [16 * 256]
+    device const half  *k_cache    [[buffer(2)]], // [max_ctx, 2, 256]
+    device const half  *v_cache    [[buffer(3)]], // [max_ctx, 2, 256]
+    device const int   *sel_blocks [[buffer(4)]], // [512] selected block IDs when sparse
+    device float       *attn_out   [[buffer(5)]], // [16 * 256]
+    constant uint      &n_ctx      [[buffer(6)]], // number of valid tokens (pos + 1)
+    constant uint      &use_sparse [[buffer(7)]],
+    uint h                         [[threadgroup_position_in_grid]],
+    uint d                         [[thread_index_in_threadgroup]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    uint hk = h >> 3; // 16 Q heads / 2 KV heads = 8 Q heads per KV head
+    float qd = q_in[h * 256 + d];
+    const float kq_scale = 1.0f / 16.0f; // 1 / sqrt(256)
+
+    threadgroup float tg_red[8];
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    float acc_v = 0.0f;
+
+    uint n_iters = use_sparse ? (512u * 4u + (n_ctx & 3u)) : n_ctx;
+    uint tail_start = n_ctx & ~3u;
+
+    for (uint step = 0; step < n_iters; ++step) {
+        uint t;
+        if (!use_sparse) {
+            t = step;
+        } else if (step < 512u * 4u) {
+            int blk = sel_blocks[step >> 2];
+            if (blk < 0) continue;
+            t = uint(blk) * 4u + (step & 3u);
+        } else {
+            t = tail_start + (step - 512u * 4u);
+        }
+
+        ulong kv_off = (ulong)t * 512UL + (ulong)hk * 256UL + (ulong)d;
+        float kd = float(k_cache[kv_off]);
+        float vd = float(v_cache[kv_off]);
+
+        float prod = simd_sum(qd * kd);
+        if (simd_lane == 0) tg_red[simd_id] = prod;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float score = (tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3] +
+                       tg_red[4] + tg_red[5] + tg_red[6] + tg_red[7]) * kq_scale;
+
+        float new_m = max(m_max, score);
+        float alpha = exp(m_max - new_m);
+        float p     = exp(score - new_m);
+        acc_v = fma(acc_v, alpha, p * vd);
+        l_sum = fma(l_sum, alpha, p);
+        m_max = new_m;
+    }
+
+    float out_val = (l_sum > 0.0f) ? (acc_v / l_sum) : 0.0f;
+    attn_out[h * 256 + d] = out_val * fast_sigmoid(gate_in[h * 256 + d]);
+}
+
+// ============================================================================
+// 6. Fused Single-Dispatch MoE Layer Kernels (Trick #1: On-Chip SRAM Fusion)
+// ============================================================================
+
+// Step 1: Fused Router GEMV (2048->256) + Softmax + Top-8 Selection + Renorm + Shared Gate
+// Dispatch: 1 threadgroup x 256 threads (each thread owns 1 of 256 experts!)
+kernel void moe_router_topk(
+    device const float *x          [[buffer(0)]], // [2048]
+    device const float *w_router   [[buffer(1)]], // [256, 2048] F32
+    device const float *w_sh_gate  [[buffer(2)]], // [2048] F32
+    device uint        *top_ids    [[buffer(3)]], // [8]
+    device float       *top_w      [[buffer(4)]], // [9] (0..7 = routed weights, 8 = shared gate)
+    uint tid                       [[thread_index_in_threadgroup]])
+{
+    // Pin x[2048] in threadgroup SRAM (8 KB)
+    threadgroup float sx[2048];
+    for (uint j = tid; j < 2048; j += 256) sx[j] = x[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Each thread computes dot(w_router[tid], sx)
+    device const float *wr = w_router + (ulong)tid * 2048UL;
+    float logit = 0.0f;
+    for (uint j = 0; j < 2048; j += 4) {
+        logit = fma(wr[j + 0], sx[j + 0], logit);
+        logit = fma(wr[j + 1], sx[j + 1], logit);
+        logit = fma(wr[j + 2], sx[j + 2], logit);
+        logit = fma(wr[j + 3], sx[j + 3], logit);
+    }
+
+    threadgroup float logits[256];
+    logits[tid] = logit;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        // Stable softmax over 256 logits
+        float max_l = logits[0];
+        for (uint e = 1; e < 256; ++e) max_l = max(max_l, logits[e]);
+        float sum_e = 0.0f;
+        for (uint e = 0; e < 256; ++e) {
+            logits[e] = exp(logits[e] - max_l);
+            sum_e += logits[e];
+        }
+        float inv_sum = 1.0f / sum_e;
+        for (uint e = 0; e < 256; ++e) logits[e] *= inv_sum;
+
+        // Top-8 selection + renormalization (norm_topk_prob = true)
+        float sel_sum = 0.0f;
+        for (uint k = 0; k < Q4_TOP_K; ++k) {
+            float best_p = -1.0f;
+            uint  best_e = 0;
+            for (uint e = 0; e < 256; ++e) {
+                if (logits[e] > best_p) { best_p = logits[e]; best_e = e; }
+            }
+            top_ids[k] = best_e;
+            top_w[k]   = best_p;
+            sel_sum   += best_p;
+            logits[best_e] = -2.0f;
+        }
+        float inv_sel = 1.0f / max(sel_sum, 1e-12f);
+        for (uint k = 0; k < Q4_TOP_K; ++k) top_w[k] *= inv_sel;
+
+        // Shared expert gate: sigmoid(dot(w_sh_gate, sx))
+        float sg = 0.0f;
+        for (uint j = 0; j < 2048; ++j) sg = fma(w_sh_gate[j], sx[j], sg);
+        top_w[8] = fast_sigmoid(sg);
+    }
+}
+
+// Step 2: Fused Gate + Up + SwiGLU for ALL 8 Routed Experts (Q2_G128) + 1 Shared Expert (Q4_0)
+// Keeps x[2048] pinned in 8 KB threadgroup SRAM; dequantizes Q2_G128 straight in registers!
+// Dispatch: (512 / 4 = 128) threadgroups in X, 9 in Y (0..7 = routed experts, 8 = shared expert),
+//           128 threads/threadgroup (4 simdgroups = 4 output rows per threadgroup)
+kernel void moe_fused_gate_up_swiglu(
+    device const float   *x          [[buffer(0)]], // [2048]
+    device const uint8_t *w_gate_exp [[buffer(1)]], // [256, 512, 2048] Q2_G128
+    device const uint8_t *w_up_exp   [[buffer(2)]], // [256, 512, 2048] Q2_G128
+    device const uint8_t *w_gate_sh  [[buffer(3)]], // [512, 2048] Q4_0
+    device const uint8_t *w_up_sh    [[buffer(4)]], // [512, 2048] Q4_0
+    device const uint    *top_ids    [[buffer(5)]], // [8]
+    device float         *inter      [[buffer(6)]], // [9, 512]
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint  tid                        [[thread_index_in_threadgroup]],
+    uint  simd_lane                  [[thread_index_in_simdgroup]],
+    uint  simd_id                    [[simdgroup_index_in_threadgroup]])
+{
+    // Pin x[2048] in 8 KB on-chip SRAM
+    threadgroup float sx[2048];
+    for (uint j = tid; j < 2048; j += 128) sx[j] = x[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row    = tgid.x * 4 + simd_id; // 0..511
+    uint slot   = tgid.y;               // 0..7 routed, 8 shared
+    if (row >= Q4_MOE_INTER) return;
+
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+
+    if (slot < Q4_TOP_K) {
+        // Routed expert: Q2_G128 (16 blocks of 128 weights per 2048-element row; 36 bytes/block)
+        uint exp_id = top_ids[slot];
+        ulong row_stride = 16UL * 36UL; // 576 bytes per row
+        ulong exp_off    = ((ulong)exp_id * 512UL + (ulong)row) * row_stride;
+
+        device const block_q2_g128 *bg = (device const block_q2_g128 *)(w_gate_exp + exp_off);
+        device const block_q2_g128 *bu = (device const block_q2_g128 *)(w_up_exp   + exp_off);
+
+        // Each of the 32 lanes handles byte `simd_lane` (4 weights) across all 16 blocks!
+        uint base_j = simd_lane * 4;
+        for (uint b = 0; b < 16; ++b) {
+            uint off_x = b * 128 + base_j;
+            float x0 = sx[off_x + 0];
+            float x1 = sx[off_x + 1];
+            float x2 = sx[off_x + 2];
+            float x3 = sx[off_x + 3];
+            float xsum = (x0 + x1) + (x2 + x3);
+
+            uint8_t qg = bg[b].qs[simd_lane];
+            float gq = fma(float((qg >> 0) & 3u), x0,
+                       fma(float((qg >> 2) & 3u), x1,
+                       fma(float((qg >> 4) & 3u), x2,
+                           float((qg >> 6) & 3u) * x3)));
+            g_acc = fma(float(bg[b].d), gq, fma(float(bg[b].m), xsum, g_acc));
+
+            uint8_t qu = bu[b].qs[simd_lane];
+            float uq = fma(float((qu >> 0) & 3u), x0,
+                       fma(float((qu >> 2) & 3u), x1,
+                       fma(float((qu >> 4) & 3u), x2,
+                           float((qu >> 6) & 3u) * x3)));
+            u_acc = fma(float(bu[b].d), uq, fma(float(bu[b].m), xsum, u_acc));
+        }
+    } else {
+        // Shared expert: Q4_0 (64 blocks of 32 weights per 2048-element row; 18 bytes/block)
+        ulong row_off = (ulong)row * 64UL * 18UL;
+        device const block_q4_0 *bg = (device const block_q4_0 *)(w_gate_sh + row_off);
+        device const block_q4_0 *bu = (device const block_q4_0 *)(w_up_sh   + row_off);
+
+        for (uint b = simd_lane; b < 64; b += 32) {
+            uint off_x = b << 5;
+            float gsq = 0.0f, usq = 0.0f, sx_sum = 0.0f;
+            for (uint j = 0; j < 16; ++j) {
+                float x0 = sx[off_x + j];
+                float x1 = sx[off_x + j + 16];
+                sx_sum += x0 + x1;
+                uint8_t qg = bg[b].qs[j];
+                uint8_t qu = bu[b].qs[j];
+                gsq = fma(float(qg & 0x0Fu), x0, fma(float(qg >> 4), x1, gsq));
+                usq = fma(float(qu & 0x0Fu), x0, fma(float(qu >> 4), x1, usq));
+            }
+            g_acc = fma(float(bg[b].d), gsq - 8.0f * sx_sum, g_acc);
+            u_acc = fma(float(bu[b].d), usq - 8.0f * sx_sum, u_acc);
+        }
+    }
+
+    g_acc = simd_sum(g_acc);
+    u_acc = simd_sum(u_acc);
+    if (simd_lane == 0) {
+        inter[slot * Q4_MOE_INTER + row] = fast_silu(g_acc) * u_acc;
+    }
+}
+
+// Step 3: Fused Down-Projection + Weighted Reduction Across All 8 Routed + 1 Shared Expert
+// Pins ALL 9 x 512 intermediates (18 KB < 32 KB) inside M5 threadgroup SRAM!
+// Zero atomics, zero extra passes — writes final ffn_out[2048] ONCE.
+// Dispatch: (2048 / 4 = 512) threadgroups x 128 threads (4 simdgroups = 4 output rows/TG)
+kernel void moe_fused_down_reduce(
+    device const float   *inter      [[buffer(0)]], // [9, 512]
+    device const uint8_t *w_down_exp [[buffer(1)]], // [256, 2048, 512] Q2_G128
+    device const uint8_t *w_down_sh  [[buffer(2)]], // [2048, 512] Q4_0
+    device const uint    *top_ids    [[buffer(3)]], // [8]
+    device const float   *top_w      [[buffer(4)]], // [9] (0..7 routed weights, 8 shared gate)
+    device float         *out_2048   [[buffer(5)]], // [2048]
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    // Pin ALL 9 x 512 = 4608 intermediates (18 KB) in M5 on-chip threadgroup SRAM!
+    threadgroup float s_inter[9 * 512];
+    for (uint i = tid; i < 9 * 512; i += 128) s_inter[i] = inter[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row = tgid * 4 + simd_id; // 0..2047
+    if (row >= Q4_HIDDEN) return;
+
+    float total = 0.0f;
+    uint base_j = simd_lane * 4;
+
+    // 1. Accumulate 8 routed experts (Q2_G128: 4 blocks of 128 per 512-element row; 36 bytes/block)
+    for (uint k = 0; k < Q4_TOP_K; ++k) {
+        uint  exp_id = top_ids[k];
+        float rw     = top_w[k];
+        ulong row_off = ((ulong)exp_id * 2048UL + (ulong)row) * (4UL * 36UL);
+        device const block_q2_g128 *bd = (device const block_q2_g128 *)(w_down_exp + row_off);
+
+        float acc = 0.0f;
+        uint s_base = k * 512;
+        for (uint b = 0; b < 4; ++b) {
+            uint ox = s_base + b * 128 + base_j;
+            float x0 = s_inter[ox + 0];
+            float x1 = s_inter[ox + 1];
+            float x2 = s_inter[ox + 2];
+            float x3 = s_inter[ox + 3];
+            float xsum = (x0 + x1) + (x2 + x3);
+
+            uint8_t q = bd[b].qs[simd_lane];
+            float qx = fma(float((q >> 0) & 3u), x0,
+                       fma(float((q >> 2) & 3u), x1,
+                       fma(float((q >> 4) & 3u), x2,
+                           float((q >> 6) & 3u) * x3)));
+            acc = fma(float(bd[b].d), qx, fma(float(bd[b].m), xsum, acc));
+        }
+        total = fma(rw, acc, total);
+    }
+
+    // 2. Accumulate 1 shared expert (Q4_0: 16 blocks of 32 per 512-element row; 18 bytes/block)
+    if (simd_lane < 16) {
+        device const block_q4_0 *bs =
+            (device const block_q4_0 *)(w_down_sh + (ulong)row * 16UL * 18UL);
+        uint ox = 8 * 512 + (simd_lane << 5);
+        float sq = 0.0f, sx_sum = 0.0f;
+        for (uint j = 0; j < 16; ++j) {
+            float x0 = s_inter[ox + j];
+            float x1 = s_inter[ox + j + 16];
+            sx_sum += x0 + x1;
+            uint8_t q = bs[simd_lane].qs[j];
+            sq = fma(float(q & 0x0Fu), x0, fma(float(q >> 4), x1, sq));
+        }
+        total = fma(top_w[8] * float(bs[simd_lane].d), sq - 8.0f * sx_sum, total);
+    }
+
+    total = simd_sum(total);
+    if (simd_lane == 0) {
+        out_2048[row] = total;
+    }
+}
+
+// ============================================================================
+// 7. Utility Kernels (broadcast embedding to 4 HC streams, argmax)
+// ============================================================================
+kernel void hc_init_broadcast(
+    device const float *emb    [[buffer(0)]], // [2048]
+    device float       *res_hc [[buffer(1)]], // [8192]
+    uint j                     [[thread_position_in_grid]])
+{
+    if (j >= Q4_HIDDEN) return;
+    float v = emb[j];
+    res_hc[0 * Q4_HIDDEN + j] = v;
+    res_hc[1 * Q4_HIDDEN + j] = v;
+    res_hc[2 * Q4_HIDDEN + j] = v;
+    res_hc[3 * Q4_HIDDEN + j] = v;
+}

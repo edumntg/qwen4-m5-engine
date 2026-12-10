@@ -1,0 +1,18 @@
+# Build outputs
+build/
+pack_m5
+qwen4_m5
+test_kernels
+*.o
+*.dSYM/
+
+# Model weights & converted binaries (multi-GB)
+models/
+*.gguf
+*.gguf_file
+*.m5bin
+*.bin
+*.safetensors
+
+# macOS
+.DS_Store
