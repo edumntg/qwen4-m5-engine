@@ -13,8 +13,8 @@ No `llama.cpp`, no `MLX`, no `Core ML`, no `PyTorch` at runtime — just bare-me
 | Metric | Measured Result |
 | :--- | :--- |
 | **Model** | Qwen4-35B-A3B + 20B Engram (~55B active+table params, ~3B active/tok) |
-| **Reading (Warm Batched Prefill, 148 tok)** | **161.1 tok/s** (918.8 ms via M5 GPU Neural Accelerators + expert-grouped MoE) |
-| **Writing (Autoregressive Decode)** | **50.95 tok/s** |
+| **Reading (Warm Batched Prefill, 148 tok)** | **171.7 tok/s** (861.9 ms via 64×32 M5 GPU Neural Accelerators + half4 expert-grouped MoE) |
+| **Writing (Autoregressive Decode)** | **50.1 – 51.0 tok/s** |
 | **Metal GPU Memory Allocated** | **10.05 GB** (fits inside M5's 11.84 GB working set, zero swap) |
 | **Host Process RSS** | **0.07 GB** |
 | **20B Engram Table (11.52 GB `IQ4_NL`)** | **0 MB RAM** — streamed directly from NVMe (`F_NOCACHE` + parallel GCD `pread`, ~0.27 ms/tok overlapped with Layer 0) |

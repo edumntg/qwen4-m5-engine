@@ -157,8 +157,8 @@ kernel void f32_to_f16_buf(
     if (tid < n) dst[tid] = half(src[tid]);
 }
 
-// Batched Q8_0 GEMM using M5 GPU Neural Accelerators (mpp::tensor_ops::matmul2d)
-// Computes Y[M, N] = scale * X[M, K] * W[N, K]^T (with row stride out_stride >= N)
+// Batched Q8_0 GEMM using M5 GPU Neural Accelerators (64x32x32 tiles -> 2x weight reuse, 14 KB SRAM!)
+// Computes Y[M, N] = scale * X[M, K] * W[N, K]^T
 kernel void gemm_q8_0_nax(
     device const uint8_t *W          [[buffer(0)]],
     device const half    *X          [[buffer(1)]],
@@ -172,27 +172,27 @@ kernel void gemm_q8_0_nax(
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint  tid                        [[thread_index_in_threadgroup]])
 {
-    uint row_m = tgid.y * 32;
+    uint row_m = tgid.y * 64;
     uint col_n = tgid.x * 32;
     if (row_m >= M || col_n >= N) return;
 
-    threadgroup half  tg_A[32 * 32];
+    threadgroup half  tg_A[64 * 32];
     threadgroup half  tg_B[32 * 32];
-    threadgroup float tg_C[32 * 32];
+    threadgroup float tg_C[64 * 32];
 
-    for (uint idx = tid; idx < 1024; idx += 128) tg_C[idx] = 0.0f;
+    for (uint idx = tid; idx < 2048; idx += 128) tg_C[idx] = 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint nb_k = K >> 5;
-    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, false, false,
+    constexpr auto desc = matmul2d_descriptor(64, 32, 32, false, false, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
-    auto tA = tensor<threadgroup half,  dextents<int, 2>, tensor_inline>(tg_A, dextents<int, 2>(32, 32));
+    auto tA = tensor<threadgroup half,  dextents<int, 2>, tensor_inline>(tg_A, dextents<int, 2>(32, 64));
     auto tB = tensor<threadgroup half,  dextents<int, 2>, tensor_inline>(tg_B, dextents<int, 2>(32, 32));
-    auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(tg_C, dextents<int, 2>(32, 32));
+    auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(tg_C, dextents<int, 2>(32, 64));
 
     for (uint kb = 0; kb < nb_k; ++kb) {
-        for (uint idx = tid; idx < 1024; idx += 128) {
+        for (uint idx = tid; idx < 2048; idx += 128) {
             uint lm = idx >> 5, lk = idx & 31, gm = row_m + lm;
             tg_A[idx] = (gm < M) ? X[gm * in_stride + kb * 32 + lk] : half(0.0h);
         }
@@ -211,14 +211,14 @@ kernel void gemm_q8_0_nax(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (uint idx = tid; idx < 1024; idx += 128) {
+    for (uint idx = tid; idx < 2048; idx += 128) {
         uint lm = idx >> 5, ln = idx & 31;
         uint gm = row_m + lm, gn = col_n + ln;
         if (gm < M && gn < N) Y[gm * out_stride + gn] = tg_C[idx] * scale;
     }
 }
 
-// Batched Q4_0 GEMM using M5 GPU Neural Accelerators (mpp::tensor_ops::matmul2d)
+// Batched Q4_0 GEMM using M5 GPU Neural Accelerators (64x32x32 tiles -> 2x weight reuse, 14 KB SRAM!)
 kernel void gemm_q4_0_nax_scaled(
     device const uint8_t *W          [[buffer(0)]],
     device const half    *X          [[buffer(1)]],
@@ -232,27 +232,27 @@ kernel void gemm_q4_0_nax_scaled(
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint  tid                        [[thread_index_in_threadgroup]])
 {
-    uint row_m = tgid.y * 32;
+    uint row_m = tgid.y * 64;
     uint col_n = tgid.x * 32;
     if (row_m >= M || col_n >= N) return;
 
-    threadgroup half  tg_A[32 * 32];
+    threadgroup half  tg_A[64 * 32];
     threadgroup half  tg_B[32 * 32];
-    threadgroup float tg_C[32 * 32];
+    threadgroup float tg_C[64 * 32];
 
-    for (uint idx = tid; idx < 1024; idx += 128) tg_C[idx] = 0.0f;
+    for (uint idx = tid; idx < 2048; idx += 128) tg_C[idx] = 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint nb_k = K >> 5;
-    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, false, false,
+    constexpr auto desc = matmul2d_descriptor(64, 32, 32, false, false, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
-    auto tA = tensor<threadgroup half,  dextents<int, 2>, tensor_inline>(tg_A, dextents<int, 2>(32, 32));
+    auto tA = tensor<threadgroup half,  dextents<int, 2>, tensor_inline>(tg_A, dextents<int, 2>(32, 64));
     auto tB = tensor<threadgroup half,  dextents<int, 2>, tensor_inline>(tg_B, dextents<int, 2>(32, 32));
-    auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(tg_C, dextents<int, 2>(32, 32));
+    auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(tg_C, dextents<int, 2>(32, 64));
 
     for (uint kb = 0; kb < nb_k; ++kb) {
-        for (uint idx = tid; idx < 1024; idx += 128) {
+        for (uint idx = tid; idx < 2048; idx += 128) {
             uint lm = idx >> 5, lk = idx & 31, gm = row_m + lm;
             tg_A[idx] = (gm < M) ? X[gm * in_stride + kb * 32 + lk] : half(0.0h);
         }
@@ -275,10 +275,60 @@ kernel void gemm_q4_0_nax_scaled(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (uint idx = tid; idx < 1024; idx += 128) {
+    for (uint idx = tid; idx < 2048; idx += 128) {
         uint lm = idx >> 5, ln = idx & 31;
         uint gm = row_m + lm, gn = col_n + ln;
         if (gm < M && gn < N) Y[gm * out_stride + gn] = tg_C[idx] * scale;
+    }
+}
+
+// Batched F32 GEMM using M5 GPU Neural Accelerators (64x32x32 tiles) for MoE Router prefill!
+kernel void gemm_f32_nax(
+    device const float *W          [[buffer(0)]],
+    device const half  *X          [[buffer(1)]],
+    device float       *Y          [[buffer(2)]],
+    constant uint      &M          [[buffer(3)]],
+    constant uint      &N          [[buffer(4)]],
+    constant uint      &K          [[buffer(5)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint  tid                      [[thread_index_in_threadgroup]])
+{
+    uint row_m = tgid.y * 64;
+    uint col_n = tgid.x * 32;
+    if (row_m >= M || col_n >= N) return;
+
+    threadgroup half  tg_A[64 * 32];
+    threadgroup half  tg_B[32 * 32];
+    threadgroup float tg_C[64 * 32];
+
+    for (uint idx = tid; idx < 2048; idx += 128) tg_C[idx] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc = matmul2d_descriptor(64, 32, 32, false, false, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto tA = tensor<threadgroup half,  dextents<int, 2>, tensor_inline>(tg_A, dextents<int, 2>(32, 64));
+    auto tB = tensor<threadgroup half,  dextents<int, 2>, tensor_inline>(tg_B, dextents<int, 2>(32, 32));
+    auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(tg_C, dextents<int, 2>(32, 64));
+
+    for (uint k0 = 0; k0 < K; k0 += 32) {
+        for (uint idx = tid; idx < 2048; idx += 128) {
+            uint lm = idx >> 5, lk = idx & 31, gm = row_m + lm;
+            tg_A[idx] = (gm < M) ? X[gm * K + k0 + lk] : half(0.0h);
+        }
+        for (uint idx = tid; idx < 1024; idx += 128) {
+            uint ln = idx >> 5, lk = idx & 31, gn = col_n + ln;
+            tg_B[lk * 32 + ln] = (gn < N) ? half(W[(ulong)gn * (ulong)K + k0 + lk]) : half(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(tA, tB, tC);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint idx = tid; idx < 2048; idx += 128) {
+        uint lm = idx >> 5, ln = idx & 31;
+        uint gm = row_m + lm, gn = col_n + ln;
+        if (gm < M && gn < N) Y[gm * N + gn] = tg_C[idx];
     }
 }
 
@@ -1736,66 +1786,73 @@ kernel void qsa_attention_gated_batch(
     attn_out[b * 4096 + h * 256 + d] = (acc_v / l_sum) * fast_sigmoid(gate_in[b * 4096 + h * 256 + d]);
 }
 
-// Batched MoE Router + Shared Gate (B threadgroups x 256 threads)
-kernel void moe_router_topk_batch(
-    device const float *x         [[buffer(0)]], // [B, 2048]
-    device const float *w_router  [[buffer(1)]], // [256, 2048]
+// Batched MoE Router Select + Shared Gate (takes precomputed NAX router logits[B, 256])
+// Dispatch: B threadgroups x 256 threads
+kernel void moe_router_select_batch(
+    device const float *logits_in [[buffer(0)]], // [B, 256] (computed by M5 NAX gemm_f32_nax!)
+    device const float *x         [[buffer(1)]], // [B, 2048]
     device const float *w_sh_gate [[buffer(2)]], // [2048]
     device uint        *top_ids   [[buffer(3)]], // [B, 8]
     device float       *top_w     [[buffer(4)]], // [B, 9]
     uint b                        [[threadgroup_position_in_grid]],
-    uint tid                      [[thread_index_in_threadgroup]])
+    uint tid                      [[thread_index_in_threadgroup]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float sx[2048];
-    device const float *xb = x + b * Q4_HIDDEN;
-    for (uint j = tid; j < 2048; j += 256) sx[j] = xb[j];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float probs[256];
+    threadgroup float tg_red[8];
 
-    device const float *wr = w_router + (ulong)tid * 2048UL;
-    float logit = 0.0f;
-    for (uint j = 0; j < 2048; j += 4) {
-        logit = fma(wr[j+0], sx[j+0], fma(wr[j+1], sx[j+1], fma(wr[j+2], sx[j+2], fma(wr[j+3], sx[j+3], logit))));
-    }
-    threadgroup float logits[256];
-    logits[tid] = logit;
+    float val = logits_in[b * 256 + tid];
+    float mx = simd_max(val);
+    if (simd_lane == 0) tg_red[simd_id] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float max_l = max(max(max(tg_red[0], tg_red[1]), max(tg_red[2], tg_red[3])),
+                      max(max(tg_red[4], tg_red[5]), max(tg_red[6], tg_red[7])));
+
+    float ex = exp(val - max_l);
+    float sm = simd_sum(ex);
+    if (simd_lane == 0) tg_red[simd_id] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_s = 1.0f / (tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3] +
+                          tg_red[4] + tg_red[5] + tg_red[6] + tg_red[7]);
+    probs[tid] = ex * inv_s;
+
+    // Parallel shared_gate dot(w_sh_gate, x[b]) across all 256 threads!
+    device const float4 *x4 = (device const float4 *)(x + b * Q4_HIDDEN);
+    device const float4 *w4 = (device const float4 *)w_sh_gate;
+    float sg_part = dot(w4[tid], x4[tid]) + dot(w4[tid + 256], x4[tid + 256]);
+    sg_part = simd_sum(sg_part);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_lane == 0) tg_red[simd_id] = sg_part;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0) {
-        float max_l = logits[0];
-        for (uint e = 1; e < 256; ++e) max_l = max(max_l, logits[e]);
-        float sum_e = 0.0f;
-        for (uint e = 0; e < 256; ++e) { logits[e] = exp(logits[e] - max_l); sum_e += logits[e]; }
-        float inv_s = 1.0f / sum_e;
-        for (uint e = 0; e < 256; ++e) logits[e] *= inv_s;
-
         float sel_sum = 0.0f;
         for (uint k = 0; k < Q4_TOP_K; ++k) {
             float best_p = -1.0f; uint best_e = 0;
-            for (uint e = 0; e < 256; ++e) { if (logits[e] > best_p) { best_p = logits[e]; best_e = e; } }
+            for (uint e = 0; e < 256; ++e) { if (probs[e] > best_p) { best_p = probs[e]; best_e = e; } }
             top_ids[b * 8 + k] = best_e;
             top_w[b * 9 + k]   = best_p;
             sel_sum += best_p;
-            logits[best_e] = -2.0f;
+            probs[best_e] = -2.0f;
         }
         float inv_sel = 1.0f / max(sel_sum, 1e-12f);
         for (uint k = 0; k < Q4_TOP_K; ++k) top_w[b * 9 + k] *= inv_sel;
-
-        float sg = 0.0f;
-        for (uint j = 0; j < 2048; ++j) sg = fma(w_sh_gate[j], sx[j], sg);
+        float sg = tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3] +
+                   tg_red[4] + tg_red[5] + tg_red[6] + tg_red[7];
         top_w[b * 9 + 8] = fast_sigmoid(sg);
     }
 }
 
 // ============================================================================
-// Expert-Grouped Batched MoE for High-Speed Prefill (reads each active expert ONCE!)
+// Expert-Grouped Batched MoE for High-Speed Prefill (half4 activations, 8 tokens/pass!)
 // ============================================================================
 
-// Step 1: Build per-expert token buckets from top_ids[B, 8] (1 threadgroup x 256 threads, 1 thread/expert)
 kernel void moe_build_buckets(
     device const uint *top_ids     [[buffer(0)]], // [B, 8]
     device uint       *exp_counts  [[buffer(1)]], // [256]
-    device uint       *exp_toks    [[buffer(2)]], // [256, 128] (token index b)
-    device uint       *exp_slots   [[buffer(3)]], // [256, 128] (slot k in 0..7)
+    device uint       *exp_toks    [[buffer(2)]], // [256, 128]
+    device uint       *exp_slots   [[buffer(3)]], // [256, 128]
     constant uint     &B           [[buffer(4)]],
     uint e                         [[thread_index_in_threadgroup]])
 {
@@ -1814,16 +1871,16 @@ kernel void moe_build_buckets(
     exp_counts[e] = cnt;
 }
 
-// Step 2: Expert-Grouped Gate/Up/SwiGLU — reads Q2_G128 expert weights ONCE for all tokens hitting expert e!
-// Dispatch: grid = (512 / 4 = 128, 256), threads = (128, 1, 1) (4 simdgroups = 4 output rows/TG)
+// Step 2: Expert-Grouped Gate/Up/SwiGLU — scalar registers (ZERO stack spill!), half4 x, Q2_G128 reused 4x!
+// Dispatch: grid = (512 / 4 = 128, 256), threads = (128, 1, 1)
 kernel void moe_grouped_gate_up_swiglu(
-    device const float   *x          [[buffer(0)]], // [B, 2048]
+    device const half    *x_f16      [[buffer(0)]], // [B, 2048] FP16
     device const uint8_t *w_gate_exp [[buffer(1)]], // [256, 512, 2048] Q2_G128
     device const uint8_t *w_up_exp   [[buffer(2)]], // [256, 512, 2048] Q2_G128
     device const uint    *exp_counts [[buffer(3)]], // [256]
     device const uint    *exp_toks   [[buffer(4)]], // [256, 128]
     device const uint    *exp_slots  [[buffer(5)]], // [256, 128]
-    device float         *inter      [[buffer(6)]], // [B, 8, 512]
+    device half          *inter_f16  [[buffer(6)]], // [B, 8, 512] FP16
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint  simd_lane                  [[thread_index_in_simdgroup]],
     uint  simd_id                    [[simdgroup_index_in_threadgroup]])
@@ -1842,7 +1899,6 @@ kernel void moe_grouped_gate_up_swiglu(
     uint base_j = simd_lane * 4;
     uint list_base = exp_id * 128;
 
-    // Process up to 4 tokens per pass so each Q2_G128 weight byte is loaded ONCE for 4 tokens!
     for (uint ti = 0; ti < cnt; ti += 4) {
         uint n_t = min(4u, cnt - ti);
         uint t0 = exp_toks[list_base + ti + 0];
@@ -1850,16 +1906,16 @@ kernel void moe_grouped_gate_up_swiglu(
         uint t2 = (n_t > 2) ? exp_toks[list_base + ti + 2] : t0;
         uint t3 = (n_t > 3) ? exp_toks[list_base + ti + 3] : t0;
 
-        device const float *x0p = x + t0 * Q4_HIDDEN;
-        device const float *x1p = x + t1 * Q4_HIDDEN;
-        device const float *x2p = x + t2 * Q4_HIDDEN;
-        device const float *x3p = x + t3 * Q4_HIDDEN;
+        device const half *x0p = x_f16 + t0 * Q4_HIDDEN;
+        device const half *x1p = x_f16 + t1 * Q4_HIDDEN;
+        device const half *x2p = x_f16 + t2 * Q4_HIDDEN;
+        device const half *x3p = x_f16 + t3 * Q4_HIDDEN;
 
-        float g0 = 0, u0 = 0, g1 = 0, u1 = 0, g2 = 0, u2 = 0, g3 = 0, u3 = 0;
+        float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+        float g2 = 0.0f, u2 = 0.0f, g3 = 0.0f, u3 = 0.0f;
 
         for (uint blk = 0; blk < 16; ++blk) {
             uint ox = blk * 128 + base_j;
-            // Decode 4 gate weights + 4 up weights ONCE into registers!
             float dg = float(bg[blk].d), mg = float(bg[blk].m);
             uint8_t qg = bg[blk].qs[simd_lane];
             float4 wg = float4((qg>>0)&3u, (qg>>2)&3u, (qg>>4)&3u, (qg>>6)&3u) * dg + mg;
@@ -1868,35 +1924,33 @@ kernel void moe_grouped_gate_up_swiglu(
             uint8_t qu = bu[blk].qs[simd_lane];
             float4 wu = float4((qu>>0)&3u, (qu>>2)&3u, (qu>>4)&3u, (qu>>6)&3u) * du + mu;
 
-            float4 v0 = *(device const float4 *)(x0p + ox);
+            float4 v0 = float4(*(device const half4 *)(x0p + ox));
             g0 += dot(wg, v0); u0 += dot(wu, v0);
-            if (n_t > 1) { float4 v1 = *(device const float4 *)(x1p + ox); g1 += dot(wg, v1); u1 += dot(wu, v1); }
-            if (n_t > 2) { float4 v2 = *(device const float4 *)(x2p + ox); g2 += dot(wg, v2); u2 += dot(wu, v2); }
-            if (n_t > 3) { float4 v3 = *(device const float4 *)(x3p + ox); g3 += dot(wg, v3); u3 += dot(wu, v3); }
+            if (n_t > 1) { float4 v1 = float4(*(device const half4 *)(x1p + ox)); g1 += dot(wg, v1); u1 += dot(wu, v1); }
+            if (n_t > 2) { float4 v2 = float4(*(device const half4 *)(x2p + ox)); g2 += dot(wg, v2); u2 += dot(wu, v2); }
+            if (n_t > 3) { float4 v3 = float4(*(device const half4 *)(x3p + ox)); g3 += dot(wg, v3); u3 += dot(wu, v3); }
         }
 
         g0 = simd_sum(g0); u0 = simd_sum(u0);
-        if (simd_lane == 0) inter[(t0 * 8 + exp_slots[list_base + ti + 0]) * Q4_MOE_INTER + row] = fast_silu(g0) * u0;
+        if (simd_lane == 0) inter_f16[(t0 * 8 + exp_slots[list_base + ti + 0]) * Q4_MOE_INTER + row] = half(fast_silu(g0) * u0);
         if (n_t > 1) {
             g1 = simd_sum(g1); u1 = simd_sum(u1);
-            if (simd_lane == 0) inter[(t1 * 8 + exp_slots[list_base + ti + 1]) * Q4_MOE_INTER + row] = fast_silu(g1) * u1;
+            if (simd_lane == 0) inter_f16[(t1 * 8 + exp_slots[list_base + ti + 1]) * Q4_MOE_INTER + row] = half(fast_silu(g1) * u1);
         }
         if (n_t > 2) {
             g2 = simd_sum(g2); u2 = simd_sum(u2);
-            if (simd_lane == 0) inter[(t2 * 8 + exp_slots[list_base + ti + 2]) * Q4_MOE_INTER + row] = fast_silu(g2) * u2;
+            if (simd_lane == 0) inter_f16[(t2 * 8 + exp_slots[list_base + ti + 2]) * Q4_MOE_INTER + row] = half(fast_silu(g2) * u2);
         }
         if (n_t > 3) {
             g3 = simd_sum(g3); u3 = simd_sum(u3);
-            if (simd_lane == 0) inter[(t3 * 8 + exp_slots[list_base + ti + 3]) * Q4_MOE_INTER + row] = fast_silu(g3) * u3;
+            if (simd_lane == 0) inter_f16[(t3 * 8 + exp_slots[list_base + ti + 3]) * Q4_MOE_INTER + row] = half(fast_silu(g3) * u3);
         }
     }
 }
 
-// Step 3: Expert-Grouped Down-Projection — reads Q2_G128 down weights ONCE for all tokens hitting expert e!
-// Writes per-slot output into slot_out[B, 8, 2048] (zero atomics!)
-// Dispatch: grid = (2048 / 4 = 512, 256), threads = (128, 1, 1)
+// Step 3: Expert-Grouped Down-Projection — reads Q2_G128 down weights ONCE for ALL cnt tokens (half4 inter)!
 kernel void moe_grouped_down(
-    device const float   *inter      [[buffer(0)]], // [B, 8, 512]
+    device const half    *inter_f16  [[buffer(0)]], // [B, 8, 512] FP16
     device const uint8_t *w_down_exp [[buffer(1)]], // [256, 2048, 512] Q2_G128
     device const uint    *exp_counts [[buffer(2)]], // [256]
     device const uint    *exp_toks   [[buffer(3)]], // [256, 128]
@@ -1919,7 +1973,6 @@ kernel void moe_grouped_down(
     uint base_j = simd_lane * 4;
     uint list_base = exp_id * 128;
 
-    // Decode all 4 blocks (16 weights for this lane) ONCE into registers — reused across ALL cnt tokens!
     float4 w0, w1, w2, w3;
     {
         float d0 = float(bd[0].d), m0 = float(bd[0].m); uint8_t q0 = bd[0].qs[simd_lane];
@@ -1935,11 +1988,11 @@ kernel void moe_grouped_down(
     for (uint ti = 0; ti < cnt; ++ti) {
         uint tok  = exp_toks[list_base + ti];
         uint slot = exp_slots[list_base + ti];
-        device const float *ip = inter + (tok * 8 + slot) * Q4_MOE_INTER;
-        float acc = dot(w0, *(device const float4 *)(ip + 0   + base_j))
-                  + dot(w1, *(device const float4 *)(ip + 128 + base_j))
-                  + dot(w2, *(device const float4 *)(ip + 256 + base_j))
-                  + dot(w3, *(device const float4 *)(ip + 384 + base_j));
+        device const half *ip = inter_f16 + (tok * 8 + slot) * Q4_MOE_INTER;
+        float acc = dot(w0, float4(*(device const half4 *)(ip + 0   + base_j)))
+                  + dot(w1, float4(*(device const half4 *)(ip + 128 + base_j)))
+                  + dot(w2, float4(*(device const half4 *)(ip + 256 + base_j)))
+                  + dot(w3, float4(*(device const half4 *)(ip + 384 + base_j)));
         acc = simd_sum(acc);
         if (simd_lane == 0) {
             slot_out[(tok * 8 + slot) * Q4_HIDDEN + row] = acc;

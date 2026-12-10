@@ -25,5 +25,14 @@
     "prefill_tps": 161.1,
     "gpu_gb": 10.05,
     "engram_ms_per_tok": 0.27
+  },
+  {
+    "iter": 3,
+    "label": "v3 NAX64x32",
+    "short_desc": "64x32 M5 NAX tiles, NAX router, half4 grouped MoE",
+    "decode_tps": 50.13,
+    "prefill_tps": 171.7,
+    "gpu_gb": 10.05,
+    "engram_ms_per_tok": 0.27
   }
 ]

@@ -152,6 +152,54 @@ int main() {
             if (diff >= 1e-2f) return 1;
         }
 
+        // Test 1B: gemm_q4_0_nax_scaled (64x32x32 non-square M=80, N=96, K=128)
+        {
+            const uint32_t M = 80, N = 96, K = 128;
+            const float scale = 0.25f;
+            id<MTLBuffer> bW = [dev newBufferWithLength:(N * (K/32) * 18) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bX = [dev newBufferWithLength:(M * K * 2) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bY = [dev newBufferWithLength:(M * N * 4) options:MTLResourceStorageModeShared];
+
+            float *Wf = (float *)malloc(N * K * 4);
+            float *Wdq = (float *)malloc(N * K * 4);
+            float *Xf = (float *)malloc(M * K * 4);
+            float *Yref = (float *)calloc(M * N, 4);
+            for (uint32_t i = 0; i < N * K; ++i) Wf[i] = randf();
+            for (uint32_t r = 0; r < N; ++r) {
+                m5_block_q4_0 *dst = (m5_block_q4_0 *)((uint8_t *)bW.contents + r * (K/32) * 18);
+                quant_q4_0(Wf + r*K, dst, K);
+                dequant_q4_0(dst, Wdq + r*K, K);
+            }
+            __fp16 *Xh = (__fp16 *)bX.contents;
+            for (uint32_t i = 0; i < M * K; ++i) { float v = randf(); Xh[i] = (__fp16)v; Xf[i] = (float)Xh[i]; }
+            for (uint32_t m = 0; m < M; ++m)
+                for (uint32_t n = 0; n < N; ++n) {
+                    float s = 0; for (uint32_t k = 0; k < K; ++k) s += Xf[m*K + k] * Wdq[n*K + k];
+                    Yref[m*N + n] = s * scale;
+                }
+
+            id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gemm_q4_0_nax_scaled"] error:&err];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bW offset:0 atIndex:0];
+            [enc setBuffer:bX offset:0 atIndex:1];
+            [enc setBuffer:bY offset:0 atIndex:2];
+            [enc setBytes:&M length:4 atIndex:3];
+            [enc setBytes:&N length:4 atIndex:4];
+            [enc setBytes:&K length:4 atIndex:5];
+            [enc setBytes:&scale length:4 atIndex:6];
+            [enc setBytes:&K length:4 atIndex:7];
+            [enc setBytes:&N length:4 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((N+31)/32, (M+63)/64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            float diff = max_abs_diff((float *)bY.contents, Yref, M * N);
+            printf("[%s] gemm_q4_0_nax_scaled (64x32 M5 NAX tile): max_abs_diff = %.6f\n", diff < 1e-2f ? "PASS" : "FAIL", diff);
+            free(Wf); free(Wdq); free(Xf); free(Yref);
+            if (diff >= 1e-2f) return 1;
+        }
+
         // --------------------------------------------------------------------
         // Test 2: gdn_delta_rule_fused (Gated DeltaNet exact numerical parity)
         // --------------------------------------------------------------------
