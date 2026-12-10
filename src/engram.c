@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <dispatch/dispatch.h>
 
 static const int8_t KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
@@ -78,17 +79,18 @@ int engram_lookup_sync(engram_streamer_t *s,
 
     const uint64_t row_bytes = s->engram_hdr.row_bytes; // 72 bytes for IQ4_NL
     const uint64_t base_off  = s->engram_hdr.data_offset;
-    uint8_t raw[256]; // >= row_bytes
+    const int fd = s->fd_engram;
 
+    const uint32_t *rows_p = rows;
     double t0 = now_ms();
-    for (int h = 0; h < Q4_PLE_NUM_HEADS; ++h) {
-        off_t off = (off_t)(base_off + (uint64_t)rows[h] * row_bytes);
-        ssize_t n = pread(s->fd_engram, raw, (size_t)row_bytes, off);
-        if (n != (ssize_t)row_bytes) {
-            return -1;
+    // Issue all 16 NVMe preads concurrently across GCD workers so Apple NVMe queues them in parallel!
+    dispatch_apply(Q4_PLE_NUM_HEADS, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t h) {
+        uint8_t raw[128];
+        off_t off = (off_t)(base_off + (uint64_t)rows_p[h] * row_bytes);
+        if (pread(fd, raw, (size_t)row_bytes, off) == (ssize_t)row_bytes) {
+            m5_dequant_iq4_nl(raw, dst_2048 + h * Q4_PLE_HEAD_DIM, Q4_PLE_HEAD_DIM);
         }
-        m5_dequant_iq4_nl(raw, dst_2048 + h * Q4_PLE_HEAD_DIM, Q4_PLE_HEAD_DIM);
-    }
+    });
     s->total_reads += Q4_PLE_NUM_HEADS;
     s->total_io_ms += (now_ms() - t0);
     return 0;

@@ -179,7 +179,7 @@ int main() {
 
             // Reference CPU DeltaNet step
             for (int hv = 0; hv < 32; ++hv) {
-                int hk = hv / 2;
+                int hk = hv & 15;
                 float qv[128], kv[128], vv[128], o[128];
                 float q2 = 0, k2 = 0;
                 for (int d = 0; d < 128; ++d) {

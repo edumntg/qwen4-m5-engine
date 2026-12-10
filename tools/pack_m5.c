@@ -779,12 +779,13 @@ static void pack_engram(const gguf_file_t *core_g, const char *engram_gguf_path,
         write_all(out_fd, buf, n);
         src_off += n; left -= n;
     }
+    uint64_t total_engram_bytes = t->src_bytes;
     free(buf);
     close(out_fd);
     close(eg.fd);
     free(eg.tensors);
     printf("[pack_m5] Wrote %s (%.2f GB, %llu rows x %llu B) in %.1fs\n",
-           out_path, (double)t->src_bytes / 1e9,
+           out_path, (double)total_engram_bytes / 1e9,
            (unsigned long long)hdr.n_rows, (unsigned long long)hdr.row_bytes,
            now_sec() - t0);
 }

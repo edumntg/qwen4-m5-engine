@@ -47,6 +47,16 @@ const float *q4_engine_forward_token(q4_engine_t *eng,
                                      int32_t tok, int32_t prev1, int32_t prev2,
                                      int pos, int compute_logits);
 
+// Batched prompt prefill powered by Apple M5 GPU Neural Accelerators (mpp::tensor_ops::matmul2d).
+// Processes `n_tokens` starting at `start_pos` in chunks of up to 64 tokens, and returns
+// the logits[Q4_VOCAB_SIZE] for the final prompt token.
+const float *q4_engine_prefill(q4_engine_t *eng,
+                               const int32_t *tokens, int n_tokens,
+                               int start_pos, int32_t prev1, int32_t prev2);
+
+// Advise macOS to warm weight pages into unified memory (eliminates first-token cold mmap faults)
+void q4_engine_warmup_pages(q4_engine_t *eng);
+
 // Sample next token ID from logits[Q4_VOCAB_SIZE]
 int32_t q4_sample_token(const float *logits, const q4_gen_params_t *params, uint64_t *rng_state);
 

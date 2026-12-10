@@ -28,7 +28,8 @@ static void print_usage(const char *prog) {
         "  --top-p <f>  Top-p sampling (default: 0.95)\n"
         "  --ctx <int>  Max QSA KV context length (default: 4096)\n"
         "  --raw        Do not wrap prompt in Qwen4 chat template\n"
-        "  --no-think   Append empty <think></think> block for fast direct answers\n",
+        "  --no-think   Append empty <think></think> block for fast direct answers\n"
+        "  --bench      Run a warm 128-token prefill + 64-token decode benchmark\n",
         prog);
 }
 
@@ -38,6 +39,7 @@ int main(int argc, char **argv) {
     const char *prompt    = "Explain in three crisp sentences how Mixture-of-Experts models save compute.";
     int raw_mode = 0;
     int no_think = 1;
+    int bench_mode = 0;
 
     q4_gen_params_t gp = {
         .temperature    = 0.6f,
@@ -60,6 +62,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--raw") == 0) raw_mode = 1;
         else if (strcmp(argv[i], "--think") == 0) no_think = 0;
         else if (strcmp(argv[i], "--no-think") == 0) no_think = 1;
+        else if (strcmp(argv[i], "--bench") == 0) bench_mode = 1;
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]); return 0;
         }
@@ -72,6 +75,68 @@ int main(int argc, char **argv) {
 
     q4_engine_t *eng = q4_engine_create(model_dir, metal_src, gp.max_ctx);
     if (!eng) return 1;
+
+    if (bench_mode) {
+        const char *long_prompt =
+            "<|im_start|>user\n"
+            "Write a clear, concise technical explanation of how modern Apple Silicon unified memory, "
+            "hardware matrix neural accelerators, sparse Mixture-of-Experts routing, linear recurrent "
+            "attention layers such as Gated DeltaNet, and NVMe-streamed n-gram embedding tables work "
+            "together to enable large 35-billion-parameter language models to run interactively inside "
+            "a 16 GB laptop without spilling weights into system swap or exceeding the memory bandwidth "
+            "budget of mobile chips. Cover memory bandwidth bottlenecks during autoregressive token "
+            "generation versus compute-bound prompt processing during batched prefill, and explain why "
+            "keeping intermediate activations inside on-chip SRAM avoids redundant global memory traffic."
+            "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+        int32_t *btoks = (int32_t *)malloc(sizeof(int32_t) * (size_t)gp.max_ctx);
+        int np = q4_tokenizer_encode(&tok, long_prompt, btoks, gp.max_ctx - 1);
+
+        // Warmup pass so all touched weight pages are resident in unified memory
+        q4_engine_warmup_pages(eng);
+        q4_engine_prefill(eng, btoks, np, 0, -1, -1);
+        q4_engine_reset(eng);
+
+        printf("\n[bench] Warm batched prefill (%d tokens via M5 NAX) + %d decode tokens...\n",
+               np, gp.max_new_tokens);
+        printf("------------------------------------------------------------------------\n");
+
+        double t0 = now_ms();
+        const float *lg = q4_engine_prefill(eng, btoks, np, 0, -1, -1);
+        double pf_ms = now_ms() - t0;
+
+        uint64_t rng = gp.seed;
+        int pos = np, ng = 0;
+        char piece[512];
+        double td0 = now_ms();
+        for (int step = 0; step < gp.max_new_tokens && pos < gp.max_ctx; ++step) {
+            int32_t nxt = q4_sample_token(lg, &gp, &rng);
+            btoks[pos] = nxt;
+            ng++;
+            if (nxt == (int32_t)tok.eos_id || nxt == tok.id_im_end || nxt == tok.id_endoftext) break;
+            int len = q4_tokenizer_decode_token(&tok, nxt, piece, sizeof(piece));
+            if (len > 0) { fwrite(piece, 1, (size_t)len, stdout); fflush(stdout); }
+            if (step + 1 < gp.max_new_tokens && pos + 1 < gp.max_ctx) {
+                lg = q4_engine_forward_token(eng, nxt, btoks[pos - 1], (pos >= 2) ? btoks[pos - 2] : -1, pos, 1);
+            }
+            pos++;
+        }
+        double dc_ms = now_ms() - td0;
+        double rss_gb = 0, gpu_gb = 0, eng_ms = 0; uint64_t eng_reads = 0;
+        q4_engine_memory_stats(eng, &rss_gb, &gpu_gb);
+        q4_engine_engram_stats(eng, &eng_reads, &eng_ms);
+        printf("\n------------------------------------------------------------------------\n");
+        printf("[bench] Reading (Prefill): %d tok in %.1f ms (%.1f tok/s)\n", np, pf_ms, (double)np / (pf_ms * 1e-3));
+        if (ng > 1) {
+            printf("[bench] Writing (Decode):  %d tok in %.1f ms (%.2f tok/s)\n", ng - 1, dc_ms, (double)(ng - 1) / (dc_ms * 1e-3));
+        }
+        printf("[bench] Engram: %llu NVMe reads in %.1f ms (0 MB RAM)\n", (unsigned long long)eng_reads, eng_ms);
+        printf("[bench] Memory: RSS %.2f GB | Metal GPU %.2f GB\n", rss_gb, gpu_gb);
+        free(btoks);
+        q4_engine_destroy(eng);
+        q4_tokenizer_free(&tok);
+        return 0;
+    }
 
     // Format prompt with Qwen4 chat template unless --raw
     char formatted[32768];
@@ -99,15 +164,9 @@ int main(int argc, char **argv) {
     printf("------------------------------------------------------------------------\n");
     fflush(stdout);
 
-    // 1. Prefill
+    // 1. Batched Prefill on M5 GPU Neural Accelerators
     double t_pf0 = now_ms();
-    const float *logits = NULL;
-    for (int i = 0; i < n_prompt; ++i) {
-        int32_t p1 = (i >= 1) ? tokens[i - 1] : -1;
-        int32_t p2 = (i >= 2) ? tokens[i - 2] : -1;
-        int need_logits = (i == n_prompt - 1);
-        logits = q4_engine_forward_token(eng, tokens[i], p1, p2, i, need_logits);
-    }
+    const float *logits = q4_engine_prefill(eng, tokens, n_prompt, 0, -1, -1);
     double prefill_ms = now_ms() - t_pf0;
 
     // 2. Autoregressive decode
