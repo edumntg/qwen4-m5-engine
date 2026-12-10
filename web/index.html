@@ -1,0 +1,760 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen4-35B-A3B · Apple M5 Bare-Metal Chat</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #121621;
+      --surface-2: #181e2c;
+      --border: #252d3f;
+      --text: #e6edf3;
+      --muted: #8b96a9;
+      --accent: #58a6ff;
+      --green: #3fb950;
+      --amber: #d29922;
+      --red: #f85149;
+      --user-bg: #1b2a4a;
+      --user-border: #2c467a;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: var(--bg); color: var(--text); font-family: var(--sans); -webkit-font-smoothing: antialiased; }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      max-width: 980px;
+      margin: 0 auto;
+    }
+
+    /* Header */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(11, 14, 20, 0.9);
+      backdrop-filter: blur(10px);
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 10px rgba(63, 185, 80, 0.7);
+      flex-shrink: 0;
+    }
+    .dot.busy {
+      background: var(--accent);
+      box-shadow: 0 0 10px rgba(88, 166, 255, 0.8);
+      animation: pulse 1s infinite ease-in-out;
+    }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+    .brand-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand-sub {
+      font-size: 11.5px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 11.5px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .pill select {
+      background: transparent;
+      border: none;
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.2;
+      vertical-align: middle;
+      outline: none;
+      cursor: pointer;
+    }
+    .pill label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      color: var(--text);
+    }
+    .pill input[type="checkbox"] {
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .btn {
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .btn:hover { border-color: var(--accent); background: #1f2739; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    /* Chat messages */
+    main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 22px 20px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      scroll-behavior: smooth;
+    }
+
+    .empty-state {
+      margin: auto;
+      text-align: center;
+      max-width: 580px;
+      padding: 20px 0;
+    }
+    .empty-state h1 {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 8px;
+    }
+    .empty-state p {
+      font-size: 13.5px;
+      color: var(--muted);
+      line-height: 1.55;
+      margin-bottom: 20px;
+    }
+    .starters {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 10px;
+    }
+    .starter {
+      text-align: left;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12.5px;
+      line-height: 1.4;
+      cursor: pointer;
+      transition: border-color 0.15s, transform 0.12s;
+    }
+    .starter:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .starter span { display: block; color: var(--muted); font-size: 11px; margin-top: 4px; }
+
+    .msg {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-width: 100%;
+    }
+    .msg.user { align-items: flex-end; }
+    .msg.assistant { align-items: flex-start; }
+
+    .bubble {
+      padding: 12px 16px;
+      border-radius: 14px;
+      font-size: 14px;
+      line-height: 1.62;
+      max-width: 88%;
+      word-wrap: break-word;
+    }
+    .msg.user .bubble {
+      background: var(--user-bg);
+      border: 1px solid var(--user-border);
+      border-bottom-right-radius: 4px;
+      white-space: pre-wrap;
+    }
+    .msg.assistant .bubble {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-bottom-left-radius: 4px;
+      width: 100%;
+      max-width: 100%;
+    }
+
+    /* Lightweight Markdown styles */
+    .md p { margin: 0 0 10px; }
+    .md p:last-child { margin-bottom: 0; }
+    .md h1, .md h2, .md h3 { margin: 14px 0 6px; font-weight: 700; letter-spacing: -0.01em; }
+    .md h1 { font-size: 17px; }
+    .md h2 { font-size: 15.5px; }
+    .md h3 { font-size: 14.5px; }
+    .md ul, .md ol { margin: 6px 0 10px 20px; }
+    .md li { margin: 3px 0; }
+    .md code {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      background: #0d111a;
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 5px;
+    }
+    .md pre {
+      position: relative;
+      background: #090c12;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      overflow-x: auto;
+      margin: 10px 0;
+    }
+    .md pre code {
+      background: none;
+      border: none;
+      padding: 0;
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      padding: 3px 8px;
+      font-size: 11px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .copy-btn:hover { color: var(--text); border-color: var(--accent); }
+
+    details.think-box {
+      margin-bottom: 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #0e121b;
+      padding: 6px 10px;
+    }
+    details.think-box summary {
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+      user-select: none;
+    }
+    details.think-box .think-body {
+      margin-top: 8px;
+      font-size: 12.5px;
+      color: var(--muted);
+      white-space: pre-wrap;
+      line-height: 1.5;
+    }
+
+    .cursor {
+      display: inline-block;
+      width: 7px;
+      height: 14px;
+      background: var(--accent);
+      margin-left: 3px;
+      vertical-align: text-bottom;
+      animation: blink 0.8s steps(2, start) infinite;
+    }
+    @keyframes blink { to { visibility: hidden; } }
+
+    /* Per-response tok/s metrics bar */
+    .metrics {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      padding: 2px 4px;
+    }
+    .m-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .m-write {
+      color: var(--green);
+      border-color: rgba(63, 185, 80, 0.35);
+      background: rgba(63, 185, 80, 0.08);
+      font-weight: 700;
+    }
+    .m-read {
+      color: var(--accent);
+      border-color: rgba(88, 166, 255, 0.35);
+      background: rgba(88, 166, 255, 0.08);
+      font-weight: 700;
+    }
+
+    /* Composer */
+    footer {
+      padding: 12px 20px 18px;
+      border-top: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .composer {
+      display: flex;
+      align-items: flex-end;
+      gap: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px 12px;
+      transition: border-color 0.15s;
+    }
+    .composer:focus-within { border-color: var(--accent); }
+    textarea {
+      flex: 1;
+      background: transparent;
+      border: none;
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      resize: none;
+      max-height: 180px;
+      outline: none;
+    }
+    textarea::placeholder { color: var(--muted); }
+    .send-btn {
+      padding: 8px 16px;
+      border-radius: 10px;
+      border: none;
+      background: var(--accent);
+      color: #08111e;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: opacity 0.15s;
+    }
+    .send-btn:hover { opacity: 0.9; }
+    .send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .send-btn.stop {
+      background: var(--red);
+      color: #fff;
+    }
+    .footer-hint {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 7px;
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--mono);
+      padding: 0 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <div id="statusDot" class="dot"></div>
+        <div>
+          <div class="brand-title">Qwen4-35B-A3B <span style="color:var(--muted);font-weight:500">+ 20B Engram</span></div>
+          <div id="hwInfo" class="brand-sub">Apple M5 · Metal 4 NAX · loading telemetry...</div>
+        </div>
+      </div>
+      <div class="controls">
+        <div class="pill">
+          <label><input id="thinkToggle" type="checkbox"> Think</label>
+        </div>
+        <div class="pill">
+          <span>Temp</span>
+          <select id="tempSel">
+            <option value="0.0" selected>0.0</option>
+            <option value="0.3">0.3</option>
+            <option value="0.6">0.6</option>
+            <option value="0.8">0.8</option>
+          </select>
+        </div>
+        <div class="pill">
+          <span>Max</span>
+          <select id="maxTokSel">
+            <option value="256">256</option>
+            <option value="512">512</option>
+            <option value="1024" selected>1024</option>
+            <option value="2048">2048</option>
+          </select>
+        </div>
+        <button id="resetBtn" class="btn" title="Clear KV cache and GDN state">New Chat</button>
+      </div>
+    </header>
+
+    <main id="chat">
+      <div id="emptyState" class="empty-state">
+        <h1>Bare-Metal M5 Inference</h1>
+        <p>
+          Running <strong>Qwen4-35B-A3B + 20B Engram</strong> directly on your Apple M5 GPU Neural Accelerators
+          in pure C + Metal 4 — weights stay warm in unified memory across turns.
+        </p>
+        <div class="starters">
+          <button class="starter" data-prompt="Explain in 3 concise bullets how Mixture-of-Experts and Gated DeltaNet reduce inference cost.">
+            Explain MoE + DeltaNet
+            <span>3-bullet architecture summary</span>
+          </button>
+          <button class="starter" data-prompt="Write a clean 10-line C function for binary search on a sorted int array, with edge-case notes.">
+            C Binary Search
+            <span>Code generation test</span>
+          </button>
+          <button class="starter" data-prompt="Explica en español sencillo qué ventaja tiene la memoria unificada de Apple Silicon para correr LLMs locales.">
+            Memoria Unificada M5
+            <span>Streaming UTF-8 en español</span>
+          </button>
+        </div>
+      </div>
+    </main>
+
+    <footer>
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="Ask Qwen4-35B-A3B anything... (Enter to send, Shift+Enter for newline)"></textarea>
+        <button id="sendBtn" class="send-btn">Send</button>
+      </div>
+      <div class="footer-hint">
+        <span id="ctxInfo">ctx: 0 / 4096</span>
+        <span>0 MB Engram RAM · F_NOCACHE NVMe</span>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    const chatEl = document.getElementById('chat');
+    const emptyEl = document.getElementById('emptyState');
+    const inputEl = document.getElementById('input');
+    const sendBtn = document.getElementById('sendBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    const statusDot = document.getElementById('statusDot');
+    const hwInfo = document.getElementById('hwInfo');
+    const ctxInfo = document.getElementById('ctxInfo');
+    const thinkToggle = document.getElementById('thinkToggle');
+    const tempSel = document.getElementById('tempSel');
+    const maxTokSel = document.getElementById('maxTokSel');
+
+    let isGenerating = false;
+    let abortCtrl = null;
+
+    function escHtml(s) {
+      return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    // Lightweight offline Markdown + <think> block renderer
+    function renderMarkdown(raw, streaming) {
+      let thinkHtml = '';
+      let mainText = raw;
+
+      const tOpen = raw.indexOf('<think>');
+      if (tOpen !== -1) {
+        const tClose = raw.indexOf('</think>', tOpen + 7);
+        if (tClose !== -1) {
+          const thought = raw.slice(tOpen + 7, tClose).trim();
+          mainText = (raw.slice(0, tOpen) + raw.slice(tClose + 8)).trimStart();
+          if (thought) {
+            thinkHtml = `<details class="think-box"><summary>Thought process</summary><div class="think-body">${escHtml(thought)}</div></details>`;
+          }
+        } else {
+          const thought = raw.slice(tOpen + 7).trim();
+          mainText = raw.slice(0, tOpen);
+          thinkHtml = `<details class="think-box" open><summary>Thinking...</summary><div class="think-body">${escHtml(thought)}</div></details>`;
+        }
+      }
+
+      // Extract fenced code blocks first
+      const codeBlocks = [];
+      let safe = mainText.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+        const idx = codeBlocks.length;
+        codeBlocks.push(`<pre><button class="copy-btn" onclick="copyCode(this)">Copy</button><code>${escHtml(code.replace(/\n$/, ''))}</code></pre>`);
+        return `\x00CODE${idx}\x00`;
+      });
+
+      // Handle unclosed code block while streaming
+      if (streaming) {
+        const fence = safe.indexOf('```');
+        if (fence !== -1) {
+          const after = safe.slice(fence + 3);
+          const nl = after.indexOf('\n');
+          const code = nl !== -1 ? after.slice(nl + 1) : '';
+          const idx = codeBlocks.length;
+          codeBlocks.push(`<pre><code>${escHtml(code)}</code></pre>`);
+          safe = safe.slice(0, fence) + `\x00CODE${idx}\x00`;
+        }
+      }
+
+      const lines = escHtml(safe).split('\n');
+      let html = '';
+      let inUl = false;
+      let inOl = false;
+
+      const fmtInline = (t) => t
+        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+
+      for (const line of lines) {
+        if (line.includes('\x00CODE')) {
+          if (inUl) { html += '</ul>'; inUl = false; }
+          if (inOl) { html += '</ol>'; inOl = false; }
+          html += line;
+          continue;
+        }
+        const h = line.match(/^(#{1,3})\s+(.*)$/);
+        const ul = line.match(/^\s*[-*]\s+(.*)$/);
+        const ol = line.match(/^\s*\d+\.\s+(.*)$/);
+        if (h) {
+          if (inUl) { html += '</ul>'; inUl = false; }
+          if (inOl) { html += '</ol>'; inOl = false; }
+          const lvl = h[1].length;
+          html += `<h${lvl}>${fmtInline(h[2])}</h${lvl}>`;
+        } else if (ul) {
+          if (inOl) { html += '</ol>'; inOl = false; }
+          if (!inUl) { html += '<ul>'; inUl = true; }
+          html += `<li>${fmtInline(ul[1])}</li>`;
+        } else if (ol) {
+          if (inUl) { html += '</ul>'; inUl = false; }
+          if (!inOl) { html += '<ol>'; inOl = true; }
+          html += `<li>${fmtInline(ol[1])}</li>`;
+        } else if (line.trim() === '') {
+          if (inUl) { html += '</ul>'; inUl = false; }
+          if (inOl) { html += '</ol>'; inOl = false; }
+        } else {
+          if (inUl) { html += '</ul>'; inUl = false; }
+          if (inOl) { html += '</ol>'; inOl = false; }
+          html += `<p>${fmtInline(line)}</p>`;
+        }
+      }
+      if (inUl) html += '</ul>';
+      if (inOl) html += '</ol>';
+
+      html = html.replace(/\x00CODE(\d+)\x00/g, (_, i) => codeBlocks[Number(i)]);
+      return thinkHtml + html + (streaming ? '<span class="cursor"></span>' : '');
+    }
+
+    window.copyCode = function(btn) {
+      const code = btn.nextElementSibling ? btn.nextElementSibling.textContent : '';
+      navigator.clipboard.writeText(code).then(() => {
+        btn.textContent = 'Copied';
+        setTimeout(() => btn.textContent = 'Copy', 1200);
+      });
+    };
+
+    async function loadInfo() {
+      try {
+        const res = await fetch('/api/info');
+        const info = await res.json();
+        hwInfo.textContent = `${info.chip} · GPU ${info.gpu_gb.toFixed(2)} GB · RSS ${info.rss_gb.toFixed(2)} GB`;
+        ctxInfo.textContent = `ctx: ${info.ctx_used} / ${info.ctx_max}`;
+      } catch (e) {
+        hwInfo.textContent = 'Disconnected from local server';
+      }
+    }
+
+    function autoGrow() {
+      inputEl.style.height = 'auto';
+      inputEl.style.height = Math.min(inputEl.scrollHeight, 180) + 'px';
+    }
+    inputEl.addEventListener('input', autoGrow);
+
+    function setGenerating(busy) {
+      isGenerating = busy;
+      statusDot.classList.toggle('busy', busy);
+      resetBtn.disabled = busy;
+      if (busy) {
+        sendBtn.textContent = 'Stop';
+        sendBtn.classList.add('stop');
+      } else {
+        sendBtn.textContent = 'Send';
+        sendBtn.classList.remove('stop');
+      }
+    }
+
+    function appendMessage(role, text) {
+      if (emptyEl) emptyEl.style.display = 'none';
+      const wrap = document.createElement('div');
+      wrap.className = `msg ${role}`;
+      const bubble = document.createElement('div');
+      bubble.className = role === 'assistant' ? 'bubble md' : 'bubble';
+      if (role === 'user') bubble.textContent = text;
+      wrap.appendChild(bubble);
+
+      let metricsEl = null;
+      if (role === 'assistant') {
+        metricsEl = document.createElement('div');
+        metricsEl.className = 'metrics';
+        wrap.appendChild(metricsEl);
+      }
+      chatEl.appendChild(wrap);
+      chatEl.scrollTop = chatEl.scrollHeight;
+      return { bubble, metricsEl };
+    }
+
+    async function sendPrompt(text) {
+      const msg = (text ?? inputEl.value).trim();
+      if (!msg || isGenerating) return;
+      inputEl.value = '';
+      autoGrow();
+
+      appendMessage('user', msg);
+      const { bubble, metricsEl } = appendMessage('assistant', '');
+      bubble.innerHTML = '<span style="color:var(--muted);font-size:12.5px;font-family:var(--mono)">Prefilling prompt on M5 NAX...</span><span class="cursor"></span>';
+
+      setGenerating(true);
+      abortCtrl = new AbortController();
+
+      let fullText = '';
+      let pfInfo = null;
+      let lastGenToks = 0;
+      let lastLiveTps = 0;
+
+      try {
+        const resp = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: abortCtrl.signal,
+          body: JSON.stringify({
+            message: msg,
+            temperature: parseFloat(tempSel.value),
+            max_tokens: parseInt(maxTokSel.value, 10),
+            think: thinkToggle.checked
+          })
+        });
+
+        if (!resp.ok || !resp.body) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const parts = buffer.split('\n\n');
+          buffer = parts.pop();
+
+          for (const part of parts) {
+            const line = part.trim();
+            if (!line.startsWith('data:')) continue;
+            const payload = JSON.parse(line.slice(5).trim());
+
+            if (payload.type === 'prefill') {
+              pfInfo = payload;
+              metricsEl.innerHTML =
+                `<span class="m-badge m-read">Read ${payload.tps.toFixed(1)} tok/s (${payload.tokens} tok · ${payload.ms.toFixed(0)} ms)</span>` +
+                `<span class="m-badge">Generating...</span>`;
+              ctxInfo.textContent = `ctx: ${payload.ctx_used} / 4096`;
+            } else if (payload.type === 'token') {
+              fullText += payload.text;
+              lastGenToks = payload.gen_tokens || lastGenToks;
+              lastLiveTps = payload.decode_tps || lastLiveTps;
+              bubble.innerHTML = renderMarkdown(fullText, true);
+              if (lastLiveTps > 0) {
+                const readBadge = pfInfo
+                  ? `<span class="m-badge m-read">Read ${pfInfo.tps.toFixed(1)} tok/s</span>`
+                  : '';
+                metricsEl.innerHTML =
+                  `<span class="m-badge m-write">${lastLiveTps.toFixed(2)} tok/s · ${lastGenToks} tok</span>` +
+                  readBadge;
+              }
+              chatEl.scrollTop = chatEl.scrollHeight;
+            } else if (payload.type === 'done') {
+              bubble.innerHTML = renderMarkdown(fullText || '(empty response)', false);
+              metricsEl.innerHTML =
+                `<span class="m-badge m-write">Write ${payload.decode_tps.toFixed(2)} tok/s (${payload.decode_tokens} tok · ${(payload.decode_ms / 1000).toFixed(2)} s)</span>` +
+                `<span class="m-badge m-read">Read ${payload.prefill_tps.toFixed(1)} tok/s (${payload.prefill_tokens} tok · ${payload.prefill_ms.toFixed(0)} ms)</span>` +
+                `<span class="m-badge">GPU ${payload.gpu_gb.toFixed(2)} GB · Engram ${payload.engram_reads} NVMe (${payload.engram_ms.toFixed(0)} ms, 0 MB RAM)</span>`;
+              hwInfo.textContent = `Apple M5 (Metal 4 NAX) · GPU ${payload.gpu_gb.toFixed(2)} GB · RSS ${payload.rss_gb.toFixed(2)} GB`;
+              ctxInfo.textContent = `ctx: ${payload.ctx_used} / ${payload.ctx_max}`;
+            }
+          }
+        }
+      } catch (err) {
+        if (err.name === 'AbortError') {
+          bubble.innerHTML = renderMarkdown(fullText || '(stopped)', false);
+          metricsEl.innerHTML =
+            `<span class="m-badge m-write">Stopped · ${lastLiveTps.toFixed(2)} tok/s (${lastGenToks} tok)</span>` +
+            (pfInfo ? `<span class="m-badge m-read">Read ${pfInfo.tps.toFixed(1)} tok/s</span>` : '');
+        } else {
+          bubble.innerHTML = `<span style="color:var(--red)">Error: ${escHtml(err.message)}</span>`;
+        }
+      } finally {
+        setGenerating(false);
+        abortCtrl = null;
+        chatEl.scrollTop = chatEl.scrollHeight;
+        inputEl.focus();
+      }
+    }
+
+    sendBtn.addEventListener('click', () => {
+      if (isGenerating && abortCtrl) {
+        abortCtrl.abort();
+      } else {
+        sendPrompt();
+      }
+    });
+
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendPrompt();
+      }
+    });
+
+    resetBtn.addEventListener('click', async () => {
+      if (isGenerating) return;
+      await fetch('/api/reset', { method: 'POST' });
+      chatEl.innerHTML = '';
+      if (emptyEl) {
+        emptyEl.style.display = '';
+        chatEl.appendChild(emptyEl);
+      }
+      loadInfo();
+      inputEl.focus();
+    });
+
+    document.querySelectorAll('.starter').forEach((btn) => {
+      btn.addEventListener('click', () => sendPrompt(btn.dataset.prompt));
+    });
+
+    loadInfo();
+    inputEl.focus();
+  </script>
+</body>
+</html>

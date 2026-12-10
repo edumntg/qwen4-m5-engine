@@ -49,7 +49,10 @@ qwen4-m5-engine/
 │   ├── engine.h / .mm   # Objective-C++ Metal 4 runtime (zero-copy mmap, static shared arena)
 │   ├── engram.h / .c    # Zero-RAM F_NOCACHE NVMe Engram + embedding streamer & GCD prefetch
 │   ├── tokenizer.h / .c # Standalone C GPT-2 byte-level BPE tokenizer
-│   └── main.mm          # CLI inference runner & benchmark harness
+│   ├── server.h / .mm   # Bare-metal POSIX HTTP + SSE streaming chat server (warm multi-turn)
+│   └── main.mm          # CLI inference runner, benchmark harness & --serve launcher
+├── web/
+│   └── index.html       # Zero-dependency dark-mode streaming Chat Web-App with per-reply tok/s
 ├── tools/
 │   └── pack_m5.c        # Multi-threaded C converter: GGUF -> M5-native packed binaries
 └── tests/
@@ -74,7 +77,11 @@ curl -L -o models/qwen4-engram-src.gguf \
 # 3. Pack into M5-native binaries (10.56 GB GPU core + 11.52 GB NVMe Engram + 286 MB NVMe embed + 8 MB vocab)
 ./build/pack_m5 models/qwen4-core-src.gguf models/qwen4-engram-src.gguf models/
 
-# 4. Run inference or warm benchmark
+# 4. Launch lightweight local Chat Web-App (streaming SSE + per-reply tok/s, weights stay warm!)
+./build/qwen4_m5 --serve --port 8080
+# Then open http://127.0.0.1:8080 in your browser (or run `make serve`)
+
+# 5. Or run CLI inference / warm benchmark directly
 ./build/qwen4_m5 -m models -p "Explain in three crisp sentences how Mixture-of-Experts models save compute." -n 128 -t 0.0
 ./build/qwen4_m5 -m models --bench -n 96 -t 0.0
 ```

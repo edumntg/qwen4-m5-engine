@@ -4,6 +4,7 @@
 #include "engine.h"
 #include "tokenizer.h"
 #include "m5_format.h"
+#include "server.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,18 +31,24 @@ static void print_usage(const char *prog) {
         "  --raw        Do not wrap prompt in Qwen4 chat template\n"
         "  --no-think   Append empty <think></think> block for fast direct answers\n"
         "  --bench      Run a warm 128-token prefill + 64-token decode benchmark\n"
-        "  --profile    Run detailed per-component GPU stage profiler\n",
+        "  --profile    Run detailed per-component GPU stage profiler\n"
+        "  --serve      Launch lightweight local Chat Web-App (streaming SSE + tok/s)\n"
+        "  --port <n>   HTTP port for --serve (default: 8080)\n"
+        "  --web <path> Path to web UI HTML file (default: web/index.html)\n",
         prog);
 }
 
 int main(int argc, char **argv) {
     const char *model_dir = "models";
     const char *metal_src = "src/kernels.metal";
+    const char *web_html  = "web/index.html";
     const char *prompt    = "Explain in three crisp sentences how Mixture-of-Experts models save compute.";
     int raw_mode = 0;
     int no_think = 1;
     int bench_mode = 0;
     int profile_mode = 0;
+    int serve_mode = 0;
+    int serve_port = 8080;
 
     q4_gen_params_t gp = {
         .temperature    = 0.6f,
@@ -66,6 +73,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-think") == 0) no_think = 1;
         else if (strcmp(argv[i], "--bench") == 0) bench_mode = 1;
         else if (strcmp(argv[i], "--profile") == 0) profile_mode = 1;
+        else if (strcmp(argv[i], "--serve") == 0) serve_mode = 1;
+        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) serve_port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--web") == 0 && i + 1 < argc) web_html = argv[++i];
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]); return 0;
         }
@@ -78,6 +88,13 @@ int main(int argc, char **argv) {
 
     q4_engine_t *eng = q4_engine_create(model_dir, metal_src, gp.max_ctx);
     if (!eng) return 1;
+
+    if (serve_mode) {
+        int rc = q4_server_run(eng, &tok, web_html, serve_port, gp.max_ctx);
+        q4_engine_destroy(eng);
+        q4_tokenizer_free(&tok);
+        return rc;
+    }
 
     if (profile_mode) {
         q4_engine_profile(eng);

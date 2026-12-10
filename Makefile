@@ -4,7 +4,7 @@ CFLAGS  := -O3 -std=c11 -Wall -Wextra -Wno-unused-parameter -march=armv8.5-a -pt
 OBJCXX  := -O3 -std=c++17 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -pthread
 FRAMEWORKS := -framework Foundation -framework Metal
 
-.PHONY: all clean test
+.PHONY: all clean test serve
 
 all: build/pack_m5 build/qwen4_m5
 
@@ -23,11 +23,17 @@ build/engram.o: src/engram.c src/engram.h src/m5_format.h | build
 build/engine.o: src/engine.mm src/engine.h src/m5_format.h src/engram.h | build
 	$(CXX) $(OBJCXX) -c src/engine.mm -o $@
 
-build/main.o: src/main.mm src/engine.h src/tokenizer.h src/m5_format.h | build
+build/server.o: src/server.mm src/server.h src/engine.h src/tokenizer.h src/m5_format.h | build
+	$(CXX) $(OBJCXX) -c src/server.mm -o $@
+
+build/main.o: src/main.mm src/engine.h src/tokenizer.h src/m5_format.h src/server.h | build
 	$(CXX) $(OBJCXX) -c src/main.mm -o $@
 
-build/qwen4_m5: build/tokenizer.o build/engram.o build/engine.o build/main.o | build
+build/qwen4_m5: build/tokenizer.o build/engram.o build/engine.o build/server.o build/main.o | build
 	$(CXX) $(OBJCXX) $^ $(FRAMEWORKS) -lm -o $@
+
+serve: build/qwen4_m5
+	./build/qwen4_m5 --serve --port 8080
 
 build/test_kernels: tests/test_kernels.mm build/engram.o src/m5_format.h src/engram.h | build
 	$(CXX) $(OBJCXX) tests/test_kernels.mm build/engram.o $(FRAMEWORKS) -lm -o $@
