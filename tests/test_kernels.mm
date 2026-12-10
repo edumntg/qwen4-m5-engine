@@ -191,11 +191,11 @@ int main() {
             [enc setBytes:&scale length:4 atIndex:6];
             [enc setBytes:&K length:4 atIndex:7];
             [enc setBytes:&N length:4 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake((N+31)/32, (M+63)/64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((N+63)/64, (M+63)/64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
 
             float diff = max_abs_diff((float *)bY.contents, Yref, M * N);
-            printf("[%s] gemm_q4_0_nax_scaled (64x32 M5 NAX tile): max_abs_diff = %.6f\n", diff < 1e-2f ? "PASS" : "FAIL", diff);
+            printf("[%s] gemm_q4_0_nax_scaled (64x64 M5 NAX cT tile): max_abs_diff = %.6f\n", diff < 1e-2f ? "PASS" : "FAIL", diff);
             free(Wf); free(Wdq); free(Xf); free(Yref);
             if (diff >= 1e-2f) return 1;
         }
@@ -268,7 +268,7 @@ int main() {
             [enc setBuffer:bN   offset:0 atIndex:5];
             [enc setBuffer:bS   offset:0 atIndex:6];
             [enc setBuffer:bOut offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
 
             float do_ = max_abs_diff((float *)bOut.contents, Oref, 4096);
@@ -277,6 +277,93 @@ int main() {
                    (do_ < 1e-4f && ds_ < 1e-4f) ? "PASS" : "FAIL", do_, ds_);
             free(Sref); free(Oref);
             if (do_ >= 1e-4f || ds_ >= 1e-4f) return 1;
+        }
+
+        // Test 2B: gdn_delta_rule_batch (8-chunk On-Chip SRAM) + gdn_rms_sigmoid_to_f16_batch (B=8)
+        {
+            const uint32_t B = 8;
+            id<MTLBuffer> bQKV  = [dev newBufferWithLength:B*8192*4  options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bQKVZ = [dev newBufferWithLength:B*12288*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bBA   = [dev newBufferWithLength:B*64*4    options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bDt   = [dev newBufferWithLength:32*4      options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bA    = [dev newBufferWithLength:32*4      options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bN    = [dev newBufferWithLength:128*4     options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bS    = [dev newBufferWithLength:32*128*128*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bRaw  = [dev newBufferWithLength:B*4096*4  options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOutH = [dev newBufferWithLength:B*4096*2  options:MTLResourceStorageModeShared];
+
+            float *qkv = (float *)bQKV.contents, *qkvz = (float *)bQKVZ.contents, *ba = (float *)bBA.contents;
+            float *dt = (float *)bDt.contents, *a = (float *)bA.contents, *nw = (float *)bN.contents;
+            float *S = (float *)bS.contents;
+            float *Sref = (float *)malloc(32*128*128*4);
+            float *Oref = (float *)malloc(B*4096*4);
+            for (uint32_t i = 0; i < B*8192;  ++i) qkv[i] = randf();
+            for (uint32_t i = 0; i < B*12288; ++i) qkvz[i] = randf();
+            for (uint32_t i = 0; i < B*64;    ++i) ba[i] = randf();
+            for (int i = 0; i < 32;  ++i) { dt[i] = randf(); a[i] = -fabsf(randf()) - 0.1f; }
+            for (int i = 0; i < 128; ++i) nw[i] = 0.5f + fabsf(randf());
+            for (int i = 0; i < 32*128*128; ++i) S[i] = Sref[i] = randf() * 0.1f;
+
+            for (uint32_t t = 0; t < B; ++t) {
+                const float *qkvt = qkv + t * 8192;
+                const float *zt   = qkvz + t * 12288 + 8192;
+                const float *bat  = ba + t * 64;
+                for (int hv = 0; hv < 32; ++hv) {
+                    int hk = hv & 15;
+                    float qv[128], kv[128], vv[128], o[128];
+                    float q2 = 0, k2 = 0;
+                    for (int d = 0; d < 128; ++d) {
+                        qv[d] = qkvt[hk*128 + d]; kv[d] = qkvt[2048 + hk*128 + d]; vv[d] = qkvt[4096 + hv*128 + d];
+                        q2 += qv[d]*qv[d]; k2 += kv[d]*kv[d];
+                    }
+                    float iq = 1.0f / sqrtf(q2 + 1e-6f) / sqrtf(128.0f);
+                    float ik = 1.0f / sqrtf(k2 + 1e-6f);
+                    for (int d = 0; d < 128; ++d) { qv[d] *= iq; kv[d] *= ik; }
+                    float beta  = ref_sigmoid(bat[hv]);
+                    float decay = expf(ref_softplus(bat[32 + hv] + dt[hv]) * a[hv]);
+                    float *Sh = Sref + hv * 128 * 128;
+                    for (int dv = 0; dv < 128; ++dv) {
+                        float vp = 0;
+                        for (int dk = 0; dk < 128; ++dk) vp += Sh[dk*128 + dv] * decay * kv[dk];
+                        float delta = beta * (vv[dv] - vp);
+                        float ov = 0;
+                        for (int dk = 0; dk < 128; ++dk) {
+                            Sh[dk*128 + dv] = Sh[dk*128 + dv] * decay + kv[dk] * delta;
+                            ov += Sh[dk*128 + dv] * qv[dk];
+                        }
+                        o[dv] = ov;
+                    }
+                    float o2 = 0; for (int d = 0; d < 128; ++d) o2 += o[d]*o[d];
+                    float io = 1.0f / sqrtf(o2 / 128.0f + 1e-6f);
+                    for (int d = 0; d < 128; ++d) Oref[t*4096 + hv*128 + d] = o[d] * io * nw[d] * ref_sigmoid(zt[hv*128 + d]);
+                }
+            }
+
+            id<MTLComputePipelineState> pso1 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gdn_delta_rule_batch"] error:&err];
+            id<MTLComputePipelineState> pso2 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gdn_rms_sigmoid_to_f16_batch"] error:&err];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso1];
+            [enc setBuffer:bQKV offset:0 atIndex:0]; [enc setBuffer:bBA offset:0 atIndex:1];
+            [enc setBuffer:bDt offset:0 atIndex:2];  [enc setBuffer:bA offset:0 atIndex:3];
+            [enc setBuffer:bS offset:0 atIndex:4];   [enc setBuffer:bRaw offset:0 atIndex:5];
+            [enc setBytes:&B length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc setComputePipelineState:pso2];
+            [enc setBuffer:bRaw offset:0 atIndex:0];  [enc setBuffer:bQKVZ offset:0 atIndex:1];
+            [enc setBuffer:bN offset:0 atIndex:2];    [enc setBuffer:bOutH offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(32, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            float *Og = (float *)malloc(B*4096*4);
+            const __fp16 *Oh = (const __fp16 *)bOutH.contents;
+            for (uint32_t i = 0; i < B*4096; ++i) Og[i] = (float)Oh[i];
+            float do_ = max_abs_diff(Og, Oref, B*4096);
+            float ds_ = max_abs_diff((float *)bS.contents, Sref, 32*128*128);
+            printf("[%s] gdn_delta_rule_batch (On-Chip SRAM 8-chunk): out_diff=%.6f state_diff=%.6f\n",
+                   (do_ < 5e-3f && ds_ < 1e-4f) ? "PASS" : "FAIL", do_, ds_);
+            free(Og); free(Sref); free(Oref);
+            if (do_ >= 5e-3f || ds_ >= 1e-4f) return 1;
         }
 
         // --------------------------------------------------------------------

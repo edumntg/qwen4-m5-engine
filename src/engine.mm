@@ -90,6 +90,8 @@ struct q4_engine {
     id<MTLComputePipelineState> pso_f32_to_f16;
     id<MTLComputePipelineState> pso_gemm_q8_nax;
     id<MTLComputePipelineState> pso_gemm_q4_nax;
+    id<MTLComputePipelineState> pso_gemm_q8_nax_32;
+    id<MTLComputePipelineState> pso_gemm_q4_nax_32;
     id<MTLComputePipelineState> pso_gemm_f32_nax;
     id<MTLComputePipelineState> pso_hc_init;
     id<MTLComputePipelineState> pso_hc_norm;
@@ -122,6 +124,7 @@ struct q4_engine {
     id<MTLComputePipelineState> pso_ple_conv_add_b;
     id<MTLComputePipelineState> pso_gdn_conv_b;
     id<MTLComputePipelineState> pso_gdn_delta_b;
+    id<MTLComputePipelineState> pso_gdn_rms_f16_b;
     id<MTLComputePipelineState> pso_qsa_norm_rope_b;
     id<MTLComputePipelineState> pso_qsa_idx_k_b;
     id<MTLComputePipelineState> pso_qsa_attn_b;
@@ -281,8 +284,35 @@ static inline void encode_gemv(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
     [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
-// Encode batched quantized GEMM on M5 GPU Neural Accelerators (mpp::tensor_ops::matmul2d):
-// Y[M, out_stride] = scale * X_f32[M, in_stride] * W[N, K]^T
+// Encode batched quantized GEMM on M5 GPU Neural Accelerators (NAX-register cT, 4-8 KB SRAM)
+// Automatically selects 32x32x32 tiles for small N (<=512 -> 4x occupancy) and 64x64x32 for large N.
+static inline void encode_gemm_nax_f16(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
+                                       const TensorRef &W, id<MTLBuffer> x_f16, uint32_t in_stride,
+                                       id<MTLBuffer> y_f32, uint32_t out_stride,
+                                       uint32_t M, uint32_t K, uint32_t N, float scale) {
+    bool use_32 = (N <= 512);
+    id<MTLComputePipelineState> pso;
+    if (use_32) {
+        pso = (W.dtype == M5_DTYPE_Q8_0) ? e->pso_gemm_q8_nax_32 : e->pso_gemm_q4_nax_32;
+    } else {
+        pso = (W.dtype == M5_DTYPE_Q8_0) ? e->pso_gemm_q8_nax : e->pso_gemm_q4_nax;
+    }
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:W.buf  offset:W.offset atIndex:0];
+    [enc setBuffer:x_f16  offset:0        atIndex:1];
+    [enc setBuffer:y_f32  offset:0        atIndex:2];
+    [enc setBytes:&M          length:4 atIndex:3];
+    [enc setBytes:&N          length:4 atIndex:4];
+    [enc setBytes:&K          length:4 atIndex:5];
+    [enc setBytes:&scale      length:4 atIndex:6];
+    [enc setBytes:&in_stride  length:4 atIndex:7];
+    [enc setBytes:&out_stride length:4 atIndex:8];
+    uint32_t tile = use_32 ? 32u : 64u;
+    [enc dispatchThreadgroups:MTLSizeMake((N + tile - 1) / tile, (M + tile - 1) / tile, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+// Encode batched quantized GEMM from FP32 X (casts X -> b_f16_tmp unless skip_cast == true)
 static inline void encode_gemm_nax(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
                                    const TensorRef &W, id<MTLBuffer> x_f32, uint32_t in_stride,
                                    id<MTLBuffer> y_f32, uint32_t out_stride,
@@ -296,20 +326,7 @@ static inline void encode_gemm_nax(q4_engine_t *e, id<MTLComputeCommandEncoder> 
         [enc dispatchThreadgroups:MTLSizeMake((total_x + 255) / 256, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-
-    id<MTLComputePipelineState> pso = (W.dtype == M5_DTYPE_Q8_0) ? e->pso_gemm_q8_nax : e->pso_gemm_q4_nax;
-    [enc setComputePipelineState:pso];
-    [enc setBuffer:W.buf        offset:W.offset atIndex:0];
-    [enc setBuffer:e->b_f16_tmp offset:0        atIndex:1];
-    [enc setBuffer:y_f32        offset:0        atIndex:2];
-    [enc setBytes:&M          length:4 atIndex:3];
-    [enc setBytes:&N          length:4 atIndex:4];
-    [enc setBytes:&K          length:4 atIndex:5];
-    [enc setBytes:&scale      length:4 atIndex:6];
-    [enc setBytes:&in_stride  length:4 atIndex:7];
-    [enc setBytes:&out_stride length:4 atIndex:8];
-    [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, (M + 63) / 64, 1)
-        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    encode_gemm_nax_f16(e, enc, W, e->b_f16_tmp, in_stride, y_f32, out_stride, M, K, N, scale);
 }
 
 // Bind a tensor name into the right struct slot
@@ -407,6 +424,8 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
         e->pso_f32_to_f16    = make_pso(e->dev, e->lib, @"f32_to_f16_buf");
         e->pso_gemm_q8_nax   = make_pso(e->dev, e->lib, @"gemm_q8_0_nax");
         e->pso_gemm_q4_nax   = make_pso(e->dev, e->lib, @"gemm_q4_0_nax_scaled");
+        e->pso_gemm_q8_nax_32 = make_pso(e->dev, e->lib, @"gemm_q8_0_nax_32");
+        e->pso_gemm_q4_nax_32 = make_pso(e->dev, e->lib, @"gemm_q4_0_nax_32");
         e->pso_gemm_f32_nax  = make_pso(e->dev, e->lib, @"gemm_f32_nax");
         e->pso_hc_init       = make_pso(e->dev, e->lib, @"hc_init_broadcast");
         e->pso_hc_norm       = make_pso(e->dev, e->lib, @"hc_grouped_rmsnorm");
@@ -438,6 +457,7 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
         e->pso_ple_conv_add_b  = make_pso(e->dev, e->lib, @"ple_dilated_conv_add_batch");
         e->pso_gdn_conv_b      = make_pso(e->dev, e->lib, @"gdn_conv1d_silu_batch");
         e->pso_gdn_delta_b     = make_pso(e->dev, e->lib, @"gdn_delta_rule_batch");
+        e->pso_gdn_rms_f16_b   = make_pso(e->dev, e->lib, @"gdn_rms_sigmoid_to_f16_batch");
         e->pso_qsa_norm_rope_b = make_pso(e->dev, e->lib, @"qsa_qk_norm_rope_store_batch");
         e->pso_qsa_idx_k_b     = make_pso(e->dev, e->lib, @"qsa_indexer_k_batch");
         e->pso_qsa_attn_b      = make_pso(e->dev, e->lib, @"qsa_attention_gated_batch");
@@ -719,7 +739,7 @@ static void encode_layer_body(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, 
         [enc setBuffer:L.ssm_norm.buf        offset:L.ssm_norm.offset atIndex:5];
         [enc setBuffer:e->gdn_ssm_states[il] offset:0 atIndex:6];
         [enc setBuffer:e->buf_gdn_out        offset:0 atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 1, 1) threadsPerThreadgroup:MTLSizeMake(Q4_GDN_HEAD_DIM, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         encode_gemv(e, enc, L.ssm_out, e->buf_gdn_out, 0, e->buf_block_out, 0, Q4_GDN_VAL_DIM, Q4_HIDDEN, 1.0f);
     } else {
@@ -896,28 +916,34 @@ static void encode_hc_mix_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> enc
                                 const TensorRef &w_norm, const TensorRef &w_down_inj, const TensorRef &w_up,
                                 uint32_t B) {
     const uint32_t stride_lo = Q4_HC_LOWRANK + Q4_HC_COUNT; // 260
+    // 1. Fused float4 Grouped RMSNorm -> FP16 b_xn[B, 8192]
     [enc setComputePipelineState:e->pso_hc_norm_b];
     [enc setBuffer:e->b_res_hc offset:0 atIndex:0];
     [enc setBuffer:w_norm.buf  offset:w_norm.offset atIndex:1];
     [enc setBuffer:e->b_xn     offset:0 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_COUNT, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    encode_gemm_nax(e, enc, w_down_inj, e->b_xn, Q4_HC_DIM, e->b_hc_lo_inj, stride_lo,
-                    B, Q4_HC_DIM, stride_lo, 0.25f);
+    // 2. W_down_inject directly on FP16 b_xn (zero cast pass!)
+    encode_gemm_nax_f16(e, enc, w_down_inj, e->b_xn, Q4_HC_DIM, e->b_hc_lo_inj, stride_lo,
+                        B, Q4_HC_DIM, stride_lo, 0.25f);
 
+    // 3. Fused SiLU(lo[0..255]) -> packed FP16 b_f16_tmp[B, 256] (zero cast pass!)
     [enc setComputePipelineState:e->pso_hc_silu_b];
     [enc setBuffer:e->b_hc_lo_inj offset:0 atIndex:0];
-    [enc setBytes:&stride_lo length:4 atIndex:1];
+    [enc setBuffer:e->b_f16_tmp   offset:0 atIndex:1];
+    [enc setBytes:&stride_lo length:4 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    encode_gemm_nax(e, enc, w_up, e->b_hc_lo_inj, stride_lo, e->b_hc_gate, Q4_HC_DIM,
-                    B, Q4_HC_LOWRANK, Q4_HC_DIM, 1.0f);
+    // 4. W_up directly on packed FP16 b_f16_tmp[B, 256]
+    encode_gemm_nax_f16(e, enc, w_up, e->b_f16_tmp, Q4_HC_LOWRANK, e->b_hc_gate, Q4_HC_DIM,
+                        B, Q4_HC_LOWRANK, Q4_HC_DIM, 1.0f);
 
+    // 5. Fused FP16-xn + Gate Sigmoid + 4-Stream Collapse -> direct FP16 b_f16_tmp[B, 2048]!
     [enc setComputePipelineState:e->pso_hc_collapse_b];
     [enc setBuffer:e->b_xn      offset:0 atIndex:0];
     [enc setBuffer:e->b_hc_gate offset:0 atIndex:1];
-    [enc setBuffer:e->b_cur     offset:0 atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc setBuffer:e->b_f16_tmp offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((Q4_HIDDEN / 4) / 256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 static void encode_hc_combine_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, uint32_t B) {
@@ -961,10 +987,10 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
     // 1. Attention HC mix
     encode_hc_mix_batch(e, enc, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, B);
 
-    // 2. Token Mixer (Gated DeltaNet or QSA)
+    // 2. Token Mixer (Gated DeltaNet or QSA) — mixed hidden is already FP16 in b_f16_tmp!
     if (q4_is_gdn_layer(il)) {
         encode_gemm_nax(e, enc, L.attn_qkv_gate,  e->b_cur, Q4_HIDDEN, e->b_qkvz, Q4_GDN_CONV_DIM + Q4_GDN_VAL_DIM,
-                        B, Q4_HIDDEN, Q4_GDN_CONV_DIM + Q4_GDN_VAL_DIM, 1.0f);
+                        B, Q4_HIDDEN, Q4_GDN_CONV_DIM + Q4_GDN_VAL_DIM, 1.0f, true);
         encode_gemm_nax(e, enc, L.ssm_beta_alpha, e->b_cur, Q4_HIDDEN, e->b_ba, Q4_GDN_V_HEADS * 2,
                         B, Q4_HIDDEN, Q4_GDN_V_HEADS * 2, 1.0f, true);
 
@@ -978,22 +1004,27 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
 
         [enc setComputePipelineState:e->pso_gdn_delta_b];
         [enc setBuffer:e->b_qkv_conv         offset:0 atIndex:0];
-        [enc setBuffer:e->b_qkvz             offset:0 atIndex:1];
-        [enc setBuffer:e->b_ba               offset:0 atIndex:2];
-        [enc setBuffer:L.ssm_dt.buf          offset:L.ssm_dt.offset   atIndex:3];
-        [enc setBuffer:L.ssm_a.buf           offset:L.ssm_a.offset    atIndex:4];
-        [enc setBuffer:L.ssm_norm.buf        offset:L.ssm_norm.offset atIndex:5];
-        [enc setBuffer:e->gdn_ssm_states[il] offset:0 atIndex:6];
-        [enc setBuffer:e->b_gdn_out          offset:0 atIndex:7];
-        [enc setBytes:&B length:4 atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 1, 1) threadsPerThreadgroup:MTLSizeMake(Q4_GDN_HEAD_DIM, 1, 1)];
+        [enc setBuffer:e->b_ba               offset:0 atIndex:1];
+        [enc setBuffer:L.ssm_dt.buf          offset:L.ssm_dt.offset   atIndex:2];
+        [enc setBuffer:L.ssm_a.buf           offset:L.ssm_a.offset    atIndex:3];
+        [enc setBuffer:e->gdn_ssm_states[il] offset:0 atIndex:4];
+        [enc setBuffer:e->b_gdn_out          offset:0 atIndex:5];
+        [enc setBytes:&B length:4 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        [enc setComputePipelineState:e->pso_gdn_rms_f16_b];
+        [enc setBuffer:e->b_gdn_out    offset:0 atIndex:0];
+        [enc setBuffer:e->b_qkvz       offset:0 atIndex:1];
+        [enc setBuffer:L.ssm_norm.buf  offset:L.ssm_norm.offset atIndex:2];
+        [enc setBuffer:e->b_f16_tmp    offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         encode_gemm_nax(e, enc, L.ssm_out, e->b_gdn_out, Q4_GDN_VAL_DIM, e->b_block_out, Q4_HIDDEN,
-                        B, Q4_GDN_VAL_DIM, Q4_HIDDEN, 1.0f);
+                        B, Q4_GDN_VAL_DIM, Q4_HIDDEN, 1.0f, true);
     } else {
-        // Indexer K pooling + Q/K/V projections (all on M5 Neural Accelerators!)
+        // Indexer K pooling + Q/K/V projections (all on M5 Neural Accelerators, input already FP16 in b_f16_tmp!)
         encode_gemm_nax(e, enc, L.idx_k_proj, e->b_cur, Q4_HIDDEN, e->b_idx_k_raw, Q4_QSA_IDX_HEAD_DIM,
-                        B, Q4_HIDDEN, Q4_QSA_IDX_HEAD_DIM, 1.0f);
+                        B, Q4_HIDDEN, Q4_QSA_IDX_HEAD_DIM, 1.0f, true);
         encode_gemm_nax(e, enc, L.attn_q,     e->b_cur, Q4_HIDDEN, e->b_q_full, Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM * 2,
                         B, Q4_HIDDEN, Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM * 2, 1.0f, true);
         encode_gemm_nax(e, enc, L.attn_k,     e->b_cur, Q4_HIDDEN, e->b_k_in,   Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM,
@@ -1042,13 +1073,13 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
     // 4. FFN HC mix
     encode_hc_mix_batch(e, enc, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, B);
 
-    // 5. Batched MoE: Cast b_cur -> b_f16_tmp ONCE, reuse across Shared Expert NAX + Router NAX + Routed Q2_G128!
+    // 5. Batched MoE: input is ALREADY FP16 in b_f16_tmp -> reuse across Shared Expert + Router NAX + Routed Q2_G128!
     encode_gemm_nax(e, enc, L.ffn_gate_shexp, e->b_cur, Q4_HIDDEN, e->b_sh_gate, Q4_SHARED_INTER_SIZE,
-                    B, Q4_HIDDEN, Q4_SHARED_INTER_SIZE, 1.0f);
+                    B, Q4_HIDDEN, Q4_SHARED_INTER_SIZE, 1.0f, true);
     encode_gemm_nax(e, enc, L.ffn_up_shexp,   e->b_cur, Q4_HIDDEN, e->b_sh_up,   Q4_SHARED_INTER_SIZE,
                     B, Q4_HIDDEN, Q4_SHARED_INTER_SIZE, 1.0f, true);
 
-    // M5 NAX Router GEMM: b_router_logits[B, 256] = b_f16_tmp[B, 2048] * ffn_gate_inp^T (reuses b_f16_tmp!)
+    // M5 NAX Router GEMM: b_router_logits[B, 256] = b_f16_tmp[B, 2048] * ffn_gate_inp^T (64x64 tiles!)
     {
         uint32_t rN = Q4_NUM_EXPERTS, rK = Q4_HIDDEN;
         [enc setComputePipelineState:e->pso_gemm_f32_nax];
@@ -1058,13 +1089,13 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
         [enc setBytes:&B  length:4 atIndex:3];
         [enc setBytes:&rN length:4 atIndex:4];
         [enc setBytes:&rK length:4 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((rN + 31) / 32, (B + 63) / 64, 1)
+        [enc dispatchThreadgroups:MTLSizeMake((rN + 31) / 32, (B + 31) / 32, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     [enc setComputePipelineState:e->pso_moe_router_b];
     [enc setBuffer:e->b_router_logits       offset:0 atIndex:0];
-    [enc setBuffer:e->b_cur                 offset:0 atIndex:1];
+    [enc setBuffer:e->b_f16_tmp             offset:0 atIndex:1];
     [enc setBuffer:L.ffn_gate_inp_shexp.buf offset:L.ffn_gate_inp_shexp.offset atIndex:2];
     [enc setBuffer:e->b_top_ids             offset:0 atIndex:3];
     [enc setBuffer:e->b_top_w               offset:0 atIndex:4];
@@ -1358,7 +1389,7 @@ void q4_engine_profile(q4_engine_t *e) {
                     [enc setBuffer:e->buf_ba offset:0 atIndex:2]; [enc setBuffer:L.ssm_dt.buf offset:L.ssm_dt.offset atIndex:3];
                     [enc setBuffer:L.ssm_a.buf offset:L.ssm_a.offset atIndex:4]; [enc setBuffer:L.ssm_norm.buf offset:L.ssm_norm.offset atIndex:5];
                     [enc setBuffer:e->gdn_ssm_states[il] offset:0 atIndex:6]; [enc setBuffer:e->buf_gdn_out offset:0 atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 1, 1) threadsPerThreadgroup:MTLSizeMake(Q4_GDN_HEAD_DIM, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     [enc endEncoding];
                     t_gdn_rec += gpu_ms(cb);
                 }
@@ -1528,7 +1559,7 @@ void q4_engine_profile(q4_engine_t *e) {
                 {
                     id<MTLCommandBuffer> cb = [e->queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    encode_gemm_nax(e, enc, L.attn_qkv_gate, e->b_cur, Q4_HIDDEN, e->b_qkvz, Q4_GDN_CONV_DIM + Q4_GDN_VAL_DIM, B, Q4_HIDDEN, Q4_GDN_CONV_DIM + Q4_GDN_VAL_DIM, 1.0f);
+                    encode_gemm_nax(e, enc, L.attn_qkv_gate, e->b_cur, Q4_HIDDEN, e->b_qkvz, Q4_GDN_CONV_DIM + Q4_GDN_VAL_DIM, B, Q4_HIDDEN, Q4_GDN_CONV_DIM + Q4_GDN_VAL_DIM, 1.0f, true);
                     encode_gemm_nax(e, enc, L.ssm_beta_alpha, e->b_cur, Q4_HIDDEN, e->b_ba, Q4_GDN_V_HEADS * 2, B, Q4_HIDDEN, Q4_GDN_V_HEADS * 2, 1.0f, true);
                     [enc endEncoding];
                     p_gdn_mm += gpu_ms(cb);
@@ -1542,19 +1573,22 @@ void q4_engine_profile(q4_engine_t *e) {
                     [enc setBytes:&B length:4 atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_CONV_DIM / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     [enc setComputePipelineState:e->pso_gdn_delta_b];
-                    [enc setBuffer:e->b_qkv_conv offset:0 atIndex:0]; [enc setBuffer:e->b_qkvz offset:0 atIndex:1];
-                    [enc setBuffer:e->b_ba offset:0 atIndex:2]; [enc setBuffer:L.ssm_dt.buf offset:L.ssm_dt.offset atIndex:3];
-                    [enc setBuffer:L.ssm_a.buf offset:L.ssm_a.offset atIndex:4]; [enc setBuffer:L.ssm_norm.buf offset:L.ssm_norm.offset atIndex:5];
-                    [enc setBuffer:e->gdn_ssm_states[il] offset:0 atIndex:6]; [enc setBuffer:e->b_gdn_out offset:0 atIndex:7];
-                    [enc setBytes:&B length:4 atIndex:8];
-                    [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 1, 1) threadsPerThreadgroup:MTLSizeMake(Q4_GDN_HEAD_DIM, 1, 1)];
+                    [enc setBuffer:e->b_qkv_conv offset:0 atIndex:0]; [enc setBuffer:e->b_ba offset:0 atIndex:1];
+                    [enc setBuffer:L.ssm_dt.buf offset:L.ssm_dt.offset atIndex:2]; [enc setBuffer:L.ssm_a.buf offset:L.ssm_a.offset atIndex:3];
+                    [enc setBuffer:e->gdn_ssm_states[il] offset:0 atIndex:4]; [enc setBuffer:e->b_gdn_out offset:0 atIndex:5];
+                    [enc setBytes:&B length:4 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [enc setComputePipelineState:e->pso_gdn_rms_f16_b];
+                    [enc setBuffer:e->b_gdn_out offset:0 atIndex:0]; [enc setBuffer:e->b_qkvz offset:0 atIndex:1];
+                    [enc setBuffer:L.ssm_norm.buf offset:L.ssm_norm.offset atIndex:2]; [enc setBuffer:e->b_f16_tmp offset:0 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     [enc endEncoding];
                     p_gdn_rec += gpu_ms(cb);
                 }
                 {
                     id<MTLCommandBuffer> cb = [e->queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    encode_gemm_nax(e, enc, L.ssm_out, e->b_gdn_out, Q4_GDN_VAL_DIM, e->b_block_out, Q4_HIDDEN, B, Q4_GDN_VAL_DIM, Q4_HIDDEN, 1.0f);
+                    encode_gemm_nax(e, enc, L.ssm_out, e->b_gdn_out, Q4_GDN_VAL_DIM, e->b_block_out, Q4_HIDDEN, B, Q4_GDN_VAL_DIM, Q4_HIDDEN, 1.0f, true);
                     [enc endEncoding];
                     p_gdn_mm += gpu_ms(cb);
                 }
@@ -1562,7 +1596,7 @@ void q4_engine_profile(q4_engine_t *e) {
                 {
                     id<MTLCommandBuffer> cb = [e->queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    encode_gemm_nax(e, enc, L.idx_k_proj, e->b_cur, Q4_HIDDEN, e->b_idx_k_raw, Q4_QSA_IDX_HEAD_DIM, B, Q4_HIDDEN, Q4_QSA_IDX_HEAD_DIM, 1.0f);
+                    encode_gemm_nax(e, enc, L.idx_k_proj, e->b_cur, Q4_HIDDEN, e->b_idx_k_raw, Q4_QSA_IDX_HEAD_DIM, B, Q4_HIDDEN, Q4_QSA_IDX_HEAD_DIM, 1.0f, true);
                     encode_gemm_nax(e, enc, L.attn_q, e->b_cur, Q4_HIDDEN, e->b_q_full, Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM * 2, B, Q4_HIDDEN, Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM * 2, 1.0f, true);
                     encode_gemm_nax(e, enc, L.attn_k, e->b_cur, Q4_HIDDEN, e->b_k_in, Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM, B, Q4_HIDDEN, Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM, 1.0f, true);
                     encode_gemm_nax(e, enc, L.attn_v, e->b_cur, Q4_HIDDEN, e->b_v_in, Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM, B, Q4_HIDDEN, Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM, 1.0f, true);
@@ -1611,7 +1645,7 @@ void q4_engine_profile(q4_engine_t *e) {
             {
                 id<MTLCommandBuffer> cb = [e->queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                encode_gemm_nax(e, enc, L.ffn_gate_shexp, e->b_cur, Q4_HIDDEN, e->b_sh_gate, Q4_SHARED_INTER_SIZE, B, Q4_HIDDEN, Q4_SHARED_INTER_SIZE, 1.0f);
+                encode_gemm_nax(e, enc, L.ffn_gate_shexp, e->b_cur, Q4_HIDDEN, e->b_sh_gate, Q4_SHARED_INTER_SIZE, B, Q4_HIDDEN, Q4_SHARED_INTER_SIZE, 1.0f, true);
                 encode_gemm_nax(e, enc, L.ffn_up_shexp, e->b_cur, Q4_HIDDEN, e->b_sh_up, Q4_SHARED_INTER_SIZE, B, Q4_HIDDEN, Q4_SHARED_INTER_SIZE, 1.0f, true);
                 {
                     uint32_t rN = Q4_NUM_EXPERTS, rK = Q4_HIDDEN;
@@ -1619,10 +1653,10 @@ void q4_engine_profile(q4_engine_t *e) {
                     [enc setBuffer:L.ffn_gate_inp.buf offset:L.ffn_gate_inp.offset atIndex:0];
                     [enc setBuffer:e->b_f16_tmp offset:0 atIndex:1]; [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
                     [enc setBytes:&B length:4 atIndex:3]; [enc setBytes:&rN length:4 atIndex:4]; [enc setBytes:&rK length:4 atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake((rN + 31) / 32, (B + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake((rN + 31) / 32, (B + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
                 [enc setComputePipelineState:e->pso_moe_router_b];
-                [enc setBuffer:e->b_router_logits offset:0 atIndex:0]; [enc setBuffer:e->b_cur offset:0 atIndex:1];
+                [enc setBuffer:e->b_router_logits offset:0 atIndex:0]; [enc setBuffer:e->b_f16_tmp offset:0 atIndex:1];
                 [enc setBuffer:L.ffn_gate_inp_shexp.buf offset:L.ffn_gate_inp_shexp.offset atIndex:2];
                 [enc setBuffer:e->b_top_ids offset:0 atIndex:3]; [enc setBuffer:e->b_top_w offset:0 atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

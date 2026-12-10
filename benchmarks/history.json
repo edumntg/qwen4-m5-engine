@@ -34,5 +34,14 @@
     "prefill_tps": 171.7,
     "gpu_gb": 10.05,
     "engram_ms_per_tok": 0.27
+  },
+  {
+    "iter": 4,
+    "label": "v4 cT+SRAM",
+    "short_desc": "NAX cooperative_tensor tiles, SRAM GDN, fused FP16 HC",
+    "decode_tps": 47.61,
+    "prefill_tps": 219.8,
+    "gpu_gb": 10.05,
+    "engram_ms_per_tok": 0.27
   }
 ]
