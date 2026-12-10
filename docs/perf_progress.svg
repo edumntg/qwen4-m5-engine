@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="672" viewBox="0 0 1000 672">
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="934" viewBox="0 0 1120 934">
   <defs>
     <linearGradient id="gradDecode" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#3fb950" stop-opacity="0.32"/>
@@ -9,171 +9,195 @@
       <stop offset="100%" stop-color="#58a6ff" stop-opacity="0.02"/>
     </linearGradient>
   </defs>
-  <rect width="1000" height="672" rx="14" fill="#0d1117"/>
-  <text x="24" y="32" fill="#f0f6fc" font-size="17" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Qwen4-35B-A3B (+ 20B Engram) on Apple M5 16GB — Optimization Progress</text>
-  <text x="24" y="50" fill="#8b949e" font-size="11.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Bare-metal C + Metal 4 (MSL 4.0) · Warm 148-token prefill &amp; 96-token decode · 10.0 GB Metal GPU · 0 MB Engram RAM (F_NOCACHE NVMe)</text>
-  <rect x="20" y="68" width="472" height="336" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-<text x="38" y="94" fill="#f0f6fc" font-size="14" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Writing Speed (Decode)</text>
-<text x="38" y="110" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Autoregressive generation (tok/s)</text>
-<rect x="325.2" y="81" width="152.8" height="24" rx="12" fill="#3fb950" fill-opacity="0.16" stroke="#3fb950" stroke-opacity="0.6" stroke-width="1"/>
-<text x="401.6" y="97" text-anchor="middle" fill="#3fb950" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">52.7 tok/s (+33.2%)</text>
-<line x1="74.0" y1="326.0" x2="450.0" y2="326.0" stroke="#21262d" stroke-width="1" stroke-dasharray=""/>
-<text x="66.0" y="330.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">0</text>
-<line x1="74.0" y1="275.0" x2="450.0" y2="275.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
-<text x="66.0" y="279.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">20</text>
-<line x1="74.0" y1="224.0" x2="450.0" y2="224.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
-<text x="66.0" y="228.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">40</text>
-<line x1="74.0" y1="173.0" x2="450.0" y2="173.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
-<text x="66.0" y="177.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">60</text>
-<line x1="74.0" y1="122.0" x2="450.0" y2="122.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
-<text x="66.0" y="126.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">80</text>
-<polygon points="74.0,326.0 74.0,225.2 127.7,221.9 181.4,196.1 235.1,198.2 288.9,204.6 342.6,189.7 396.3,192.4 450.0,191.7 450.0,326.0" fill="url(#gradDecode)"/>
-<polyline points="74.0,225.2 127.7,221.9 181.4,196.1 235.1,198.2 288.9,204.6 342.6,189.7 396.3,192.4 450.0,191.7" fill="none" stroke="#3fb950" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="74.0" cy="225.2" r="4.8" fill="#0d1117" stroke="#3fb950" stroke-width="2.5"/>
-<text x="74.0" y="215.2" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">39.5</text>
-<text x="74.0" y="342.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v0</text>
-<text x="74.0" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Initial bare-</text>
-<text x="74.0" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">metal Metal 4</text>
-<text x="74.0" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">single-token</text>
-<circle cx="127.7" cy="221.9" r="4.8" fill="#0d1117" stroke="#3fb950" stroke-width="2.5"/>
-<text x="127.7" y="211.9" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">40.8</text>
-<text x="127.7" y="342.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v1</text>
-<text x="127.7" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">M5 NAX</text>
-<text x="127.7" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">batched</text>
-<text x="127.7" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">prefill,</text>
-<circle cx="181.4" cy="196.1" r="4.8" fill="#0d1117" stroke="#3fb950" stroke-width="2.5"/>
-<text x="181.4" y="186.1" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">51.0</text>
-<text x="181.4" y="342.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v2</text>
-<text x="181.4" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Multi-core</text>
-<text x="181.4" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">MoE router,</text>
-<text x="181.4" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">coalesced</text>
-<circle cx="235.1" cy="198.2" r="4.8" fill="#0d1117" stroke="#3fb950" stroke-width="2.5"/>
-<text x="235.1" y="188.2" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">50.1</text>
-<text x="235.1" y="342.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v3</text>
-<text x="235.1" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">64x32 M5 NAX</text>
-<text x="235.1" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">tiles, NAX</text>
-<text x="235.1" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">router, half4</text>
-<circle cx="288.9" cy="204.6" r="4.8" fill="#0d1117" stroke="#3fb950" stroke-width="2.5"/>
-<text x="288.9" y="194.6" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">47.6</text>
-<text x="288.9" y="342.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v4</text>
-<text x="288.9" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX cooperati</text>
-<text x="288.9" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">ve_tensor</text>
-<text x="288.9" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">tiles, SRAM</text>
-<circle cx="342.6" cy="189.7" r="4.8" fill="#0d1117" stroke="#3fb950" stroke-width="2.5"/>
-<text x="342.6" y="179.7" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">53.4</text>
-<text x="342.6" y="342.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v5</text>
-<text x="342.6" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">FP16 router,</text>
-<text x="342.6" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">fused HC</text>
-<text x="342.6" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">combine+norm,</text>
-<circle cx="396.3" cy="192.4" r="4.8" fill="#0d1117" stroke="#3fb950" stroke-width="2.5"/>
-<text x="396.3" y="182.4" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">52.4</text>
-<text x="396.3" y="342.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v6</text>
-<text x="396.3" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX 32x64 Q2</text>
-<text x="396.3" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">MoE, dual</text>
-<text x="396.3" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">SRAM buffers,</text>
-<circle cx="450.0" cy="191.7" r="4.8" fill="#0d1117" stroke="#3fb950" stroke-width="2.5"/>
-<text x="450.0" y="181.7" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">52.7</text>
-<text x="450.0" y="342.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v7</text>
-<text x="450.0" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Register-</text>
-<text x="450.0" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">pinned</text>
-<text x="450.0" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">16-chunk GDN,</text>
-  <rect x="508" y="68" width="472" height="336" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-<text x="526" y="94" fill="#f0f6fc" font-size="14" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Reading Speed (Prefill)</text>
-<text x="526" y="110" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Warm 148-token prompt via M5 NAX (tok/s)</text>
-<rect x="798.8" y="81" width="167.2" height="24" rx="12" fill="#58a6ff" fill-opacity="0.16" stroke="#58a6ff" stroke-opacity="0.6" stroke-width="1"/>
-<text x="882.4" y="97" text-anchor="middle" fill="#58a6ff" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">337.8 tok/s (+704.3%)</text>
-<line x1="562.0" y1="326.0" x2="938.0" y2="326.0" stroke="#21262d" stroke-width="1" stroke-dasharray=""/>
-<text x="554.0" y="330.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">0</text>
-<line x1="562.0" y1="275.0" x2="938.0" y2="275.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
-<text x="554.0" y="279.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">100</text>
-<line x1="562.0" y1="224.0" x2="938.0" y2="224.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
-<text x="554.0" y="228.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">200</text>
-<line x1="562.0" y1="173.0" x2="938.0" y2="173.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
-<text x="554.0" y="177.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">300</text>
-<line x1="562.0" y1="122.0" x2="938.0" y2="122.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
-<text x="554.0" y="126.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">400</text>
-<polygon points="562.0,326.0 562.0,304.6 615.7,250.3 669.4,243.8 723.1,238.4 776.9,213.9 830.6,210.0 884.3,170.1 938.0,153.7 938.0,326.0" fill="url(#gradPrefill)"/>
-<polyline points="562.0,304.6 615.7,250.3 669.4,243.8 723.1,238.4 776.9,213.9 830.6,210.0 884.3,170.1 938.0,153.7" fill="none" stroke="#58a6ff" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="562.0" cy="304.6" r="4.8" fill="#0d1117" stroke="#58a6ff" stroke-width="2.5"/>
-<text x="562.0" y="294.6" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">42.0</text>
-<text x="562.0" y="342.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v0</text>
-<text x="562.0" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Initial bare-</text>
-<text x="562.0" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">metal Metal 4</text>
-<text x="562.0" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">single-token</text>
-<circle cx="615.7" cy="250.3" r="4.8" fill="#0d1117" stroke="#58a6ff" stroke-width="2.5"/>
-<text x="615.7" y="240.3" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">148.5</text>
-<text x="615.7" y="342.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v1</text>
-<text x="615.7" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">M5 NAX</text>
-<text x="615.7" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">batched</text>
-<text x="615.7" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">prefill,</text>
-<circle cx="669.4" cy="243.8" r="4.8" fill="#0d1117" stroke="#58a6ff" stroke-width="2.5"/>
-<text x="669.4" y="233.8" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">161.1</text>
-<text x="669.4" y="342.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v2</text>
-<text x="669.4" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Multi-core</text>
-<text x="669.4" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">MoE router,</text>
-<text x="669.4" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">coalesced</text>
-<circle cx="723.1" cy="238.4" r="4.8" fill="#0d1117" stroke="#58a6ff" stroke-width="2.5"/>
-<text x="723.1" y="228.4" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">171.7</text>
-<text x="723.1" y="342.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v3</text>
-<text x="723.1" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">64x32 M5 NAX</text>
-<text x="723.1" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">tiles, NAX</text>
-<text x="723.1" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">router, half4</text>
-<circle cx="776.9" cy="213.9" r="4.8" fill="#0d1117" stroke="#58a6ff" stroke-width="2.5"/>
-<text x="776.9" y="203.9" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">219.8</text>
-<text x="776.9" y="342.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v4</text>
-<text x="776.9" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX cooperati</text>
-<text x="776.9" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">ve_tensor</text>
-<text x="776.9" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">tiles, SRAM</text>
-<circle cx="830.6" cy="210.0" r="4.8" fill="#0d1117" stroke="#58a6ff" stroke-width="2.5"/>
-<text x="830.6" y="200.0" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">227.4</text>
-<text x="830.6" y="342.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v5</text>
-<text x="830.6" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">FP16 router,</text>
-<text x="830.6" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">fused HC</text>
-<text x="830.6" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">combine+norm,</text>
-<circle cx="884.3" cy="170.1" r="4.8" fill="#0d1117" stroke="#58a6ff" stroke-width="2.5"/>
-<text x="884.3" y="160.1" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">305.6</text>
-<text x="884.3" y="342.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v6</text>
-<text x="884.3" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX 32x64 Q2</text>
-<text x="884.3" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">MoE, dual</text>
-<text x="884.3" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">SRAM buffers,</text>
-<circle cx="938.0" cy="153.7" r="4.8" fill="#0d1117" stroke="#58a6ff" stroke-width="2.5"/>
-<text x="938.0" y="143.7" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">337.8</text>
-<text x="938.0" y="342.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v7</text>
-<text x="938.0" y="355.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Register-</text>
-<text x="938.0" y="366.5" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">pinned</text>
-<text x="938.0" y="378.0" text-anchor="middle" fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">16-chunk GDN,</text>
-  <rect x="20" y="418" width="960" height="236" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-<text x="38" y="441" fill="#f0f6fc" font-size="12" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Iteration Log (exact optimization per point)</text>
-<rect x="38" y="450" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
-<text x="52" y="462" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v0</text>
-<text x="76" y="462" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Initial bare-metal Metal 4 single-token engine baseline</text>
-<text x="962" y="462" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">39.5 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">42.0 tok/s read</tspan></text>
-<rect x="38" y="474" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
-<text x="52" y="486" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v1</text>
-<text x="76" y="486" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">M5 NAX batched prefill, expert-grouped MoE, GCD Engram</text>
-<text x="962" y="486" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">40.8 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">148.5 tok/s read</tspan></text>
-<rect x="38" y="498" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
-<text x="52" y="510" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v2</text>
-<text x="76" y="510" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Multi-core MoE router, coalesced fused HC, L1 MoE</text>
-<text x="962" y="510" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">51.0 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">161.1 tok/s read</tspan></text>
-<rect x="38" y="522" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
-<text x="52" y="534" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v3</text>
-<text x="76" y="534" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">64x32 M5 NAX tiles, NAX router, half4 grouped MoE</text>
-<text x="962" y="534" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">50.1 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">171.7 tok/s read</tspan></text>
-<rect x="38" y="546" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
-<text x="52" y="558" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v4</text>
-<text x="76" y="558" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX cooperative_tensor tiles, SRAM GDN, fused FP16 HC</text>
-<text x="962" y="558" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">47.6 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">219.8 tok/s read</tspan></text>
-<rect x="38" y="570" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
-<text x="52" y="582" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v5</text>
-<text x="76" y="582" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">FP16 router, fused HC combine+norm, wide/split-K GEMV, GPU argmax</text>
-<text x="962" y="582" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">53.4 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">227.4 tok/s read</tspan></text>
-<rect x="38" y="594" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
-<text x="52" y="606" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v6</text>
-<text x="76" y="606" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX 32x64 Q2 MoE, dual SRAM buffers, FP16 slots, B=256</text>
-<text x="962" y="606" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">52.4 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">305.6 tok/s read</tspan></text>
-<rect x="38" y="618" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
-<text x="52" y="630" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v7</text>
-<text x="76" y="630" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Register-pinned 16-chunk GDN, NAX K=64 MoE, fused batch HC</text>
-<text x="962" y="630" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">52.7 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">337.8 tok/s read</tspan></text>
+  <rect width="1120" height="934" rx="14" fill="#0d1117"/>
+  <text x="24" y="32" fill="#f0f6fc" font-size="18" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Qwen4-35B-A3B (+ 20B Engram) on Apple M5 16GB — Optimization Progress</text>
+  <text x="24" y="50" fill="#8b949e" font-size="11.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Bare-metal C + Metal 4 (MSL 4.0) · Warm 148-token prefill &amp; 96-token decode · 10.1 GB Metal GPU · 0 MB Engram RAM (F_NOCACHE NVMe)</text>
+  <rect x="20" y="68" width="1080" height="280" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="38" y="94" fill="#f0f6fc" font-size="14" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Reading Speed (Prefill)</text>
+<text x="38" y="110" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Warm 148-token prompt via M5 GPU Neural Accelerators (tok/s)</text>
+<rect x="918.8" y="81" width="167.2" height="24" rx="12" fill="#58a6ff" fill-opacity="0.16" stroke="#58a6ff" stroke-opacity="0.6" stroke-width="1"/>
+<text x="1002.4" y="97" text-anchor="middle" fill="#58a6ff" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">388.4 tok/s (+824.8%)</text>
+<line x1="78.0" y1="266.0" x2="1044.0" y2="266.0" stroke="#21262d" stroke-width="1" stroke-dasharray=""/>
+<text x="70.0" y="270.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">0</text>
+<line x1="78.0" y1="230.0" x2="1044.0" y2="230.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="70.0" y="234.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">200</text>
+<line x1="78.0" y1="194.0" x2="1044.0" y2="194.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="70.0" y="198.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">400</text>
+<line x1="78.0" y1="158.0" x2="1044.0" y2="158.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="70.0" y="162.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">600</text>
+<line x1="78.0" y1="122.0" x2="1044.0" y2="122.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="70.0" y="126.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">800</text>
+<polygon points="78.0,266.0 78.0,258.4 198.8,239.3 319.5,237.0 440.2,235.1 561.0,226.4 681.8,225.1 802.5,211.0 923.2,205.2 1044.0,196.1 1044.0,266.0" fill="url(#gradPrefill)"/>
+<polyline points="78.0,258.4 198.8,239.3 319.5,237.0 440.2,235.1 561.0,226.4 681.8,225.1 802.5,211.0 923.2,205.2 1044.0,196.1" fill="none" stroke="#58a6ff" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="78.0" cy="258.4" r="5.0" fill="#0d1117" stroke="#58a6ff" stroke-width="2.6"/>
+<text x="78.0" y="248.4" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">42.0</text>
+<text x="78.0" y="283.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v0</text>
+<text x="78.0" y="296.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Initial bare-metal</text>
+<text x="78.0" y="307.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Metal 4 single-token</text>
+<text x="78.0" y="319.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">engine baseline</text>
+<circle cx="198.8" cy="239.3" r="5.0" fill="#0d1117" stroke="#58a6ff" stroke-width="2.6"/>
+<text x="198.8" y="229.3" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">148.5</text>
+<text x="198.8" y="283.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v1</text>
+<text x="198.8" y="296.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">M5 NAX batched</text>
+<text x="198.8" y="307.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">prefill, expert-</text>
+<text x="198.8" y="319.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">grouped MoE, GCD</text>
+<text x="198.8" y="330.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Engram</text>
+<circle cx="319.5" cy="237.0" r="5.0" fill="#0d1117" stroke="#58a6ff" stroke-width="2.6"/>
+<text x="319.5" y="227.0" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">161.1</text>
+<text x="319.5" y="283.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v2</text>
+<text x="319.5" y="296.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Multi-core MoE</text>
+<text x="319.5" y="307.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">router, coalesced</text>
+<text x="319.5" y="319.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">fused HC, L1 MoE</text>
+<circle cx="440.2" cy="235.1" r="5.0" fill="#0d1117" stroke="#58a6ff" stroke-width="2.6"/>
+<text x="440.2" y="225.1" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">171.7</text>
+<text x="440.2" y="283.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v3</text>
+<text x="440.2" y="296.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">64x32 M5 NAX tiles,</text>
+<text x="440.2" y="307.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX router, half4</text>
+<text x="440.2" y="319.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">grouped MoE</text>
+<circle cx="561.0" cy="226.4" r="5.0" fill="#0d1117" stroke="#58a6ff" stroke-width="2.6"/>
+<text x="561.0" y="216.4" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">219.8</text>
+<text x="561.0" y="283.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v4</text>
+<text x="561.0" y="296.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX</text>
+<text x="561.0" y="307.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">cooperative_tensor</text>
+<text x="561.0" y="319.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">tiles, SRAM GDN,</text>
+<text x="561.0" y="330.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">fused FP16 HC</text>
+<circle cx="681.8" cy="225.1" r="5.0" fill="#0d1117" stroke="#58a6ff" stroke-width="2.6"/>
+<text x="681.8" y="215.1" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">227.4</text>
+<text x="681.8" y="283.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v5</text>
+<text x="681.8" y="296.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">FP16 router, fused</text>
+<text x="681.8" y="307.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">HC combine+norm,</text>
+<text x="681.8" y="319.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">wide/split-K GEMV,</text>
+<text x="681.8" y="330.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">GPU argmax</text>
+<circle cx="802.5" cy="211.0" r="5.0" fill="#0d1117" stroke="#58a6ff" stroke-width="2.6"/>
+<text x="802.5" y="201.0" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">305.6</text>
+<text x="802.5" y="283.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v6</text>
+<text x="802.5" y="296.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX 32x64 Q2 MoE,</text>
+<text x="802.5" y="307.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">dual SRAM buffers,</text>
+<text x="802.5" y="319.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">FP16 slots, B=256</text>
+<circle cx="923.2" cy="205.2" r="5.0" fill="#0d1117" stroke="#58a6ff" stroke-width="2.6"/>
+<text x="923.2" y="195.2" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">337.8</text>
+<text x="923.2" y="283.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v7</text>
+<text x="923.2" y="296.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Register-pinned</text>
+<text x="923.2" y="307.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">16-chunk GDN, NAX</text>
+<text x="923.2" y="319.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">K=64 MoE, fused</text>
+<text x="923.2" y="330.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">batch HC</text>
+<circle cx="1044.0" cy="196.1" r="5.0" fill="#0d1117" stroke="#58a6ff" stroke-width="2.6"/>
+<text x="1044.0" y="186.1" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">388.4</text>
+<text x="1044.0" y="283.0" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v8</text>
+<text x="1044.0" y="296.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Hybrid 64x64x32 +</text>
+<text x="1044.0" y="307.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">32x32x64 char2 NAX,</text>
+<text x="1044.0" y="319.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">16x64x64 Q2 MoE</text>
+  <rect x="20" y="362" width="1080" height="280" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="38" y="388" fill="#f0f6fc" font-size="14" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Writing Speed (Decode)</text>
+<text x="38" y="404" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Autoregressive token generation (tok/s)</text>
+<rect x="933.2" y="375" width="152.8" height="24" rx="12" fill="#3fb950" fill-opacity="0.16" stroke="#3fb950" stroke-opacity="0.6" stroke-width="1"/>
+<text x="1009.6" y="391" text-anchor="middle" fill="#3fb950" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">53.4 tok/s (+35.2%)</text>
+<line x1="78.0" y1="560.0" x2="1044.0" y2="560.0" stroke="#21262d" stroke-width="1" stroke-dasharray=""/>
+<text x="70.0" y="564.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">0</text>
+<line x1="78.0" y1="524.0" x2="1044.0" y2="524.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="70.0" y="528.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">20</text>
+<line x1="78.0" y1="488.0" x2="1044.0" y2="488.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="70.0" y="492.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">40</text>
+<line x1="78.0" y1="452.0" x2="1044.0" y2="452.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="70.0" y="456.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">60</text>
+<line x1="78.0" y1="416.0" x2="1044.0" y2="416.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="70.0" y="420.0" text-anchor="end" fill="#8b949e" font-size="10.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">80</text>
+<polygon points="78.0,560.0 78.0,488.8 198.8,486.5 319.5,468.3 440.2,469.8 561.0,474.3 681.8,463.8 802.5,465.7 923.2,465.2 1044.0,465.2 1044.0,560.0" fill="url(#gradDecode)"/>
+<polyline points="78.0,488.8 198.8,486.5 319.5,468.3 440.2,469.8 561.0,474.3 681.8,463.8 802.5,465.7 923.2,465.2 1044.0,465.2" fill="none" stroke="#3fb950" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="78.0" cy="488.8" r="5.0" fill="#0d1117" stroke="#3fb950" stroke-width="2.6"/>
+<text x="78.0" y="478.8" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">39.5</text>
+<text x="78.0" y="577.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v0</text>
+<text x="78.0" y="590.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Initial bare-metal</text>
+<text x="78.0" y="601.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Metal 4 single-token</text>
+<text x="78.0" y="613.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">engine baseline</text>
+<circle cx="198.8" cy="486.5" r="5.0" fill="#0d1117" stroke="#3fb950" stroke-width="2.6"/>
+<text x="198.8" y="476.5" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">40.8</text>
+<text x="198.8" y="577.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v1</text>
+<text x="198.8" y="590.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">M5 NAX batched</text>
+<text x="198.8" y="601.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">prefill, expert-</text>
+<text x="198.8" y="613.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">grouped MoE, GCD</text>
+<text x="198.8" y="624.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Engram</text>
+<circle cx="319.5" cy="468.3" r="5.0" fill="#0d1117" stroke="#3fb950" stroke-width="2.6"/>
+<text x="319.5" y="458.3" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">51.0</text>
+<text x="319.5" y="577.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v2</text>
+<text x="319.5" y="590.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Multi-core MoE</text>
+<text x="319.5" y="601.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">router, coalesced</text>
+<text x="319.5" y="613.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">fused HC, L1 MoE</text>
+<circle cx="440.2" cy="469.8" r="5.0" fill="#0d1117" stroke="#3fb950" stroke-width="2.6"/>
+<text x="440.2" y="459.8" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">50.1</text>
+<text x="440.2" y="577.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v3</text>
+<text x="440.2" y="590.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">64x32 M5 NAX tiles,</text>
+<text x="440.2" y="601.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX router, half4</text>
+<text x="440.2" y="613.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">grouped MoE</text>
+<circle cx="561.0" cy="474.3" r="5.0" fill="#0d1117" stroke="#3fb950" stroke-width="2.6"/>
+<text x="561.0" y="464.3" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">47.6</text>
+<text x="561.0" y="577.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v4</text>
+<text x="561.0" y="590.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX</text>
+<text x="561.0" y="601.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">cooperative_tensor</text>
+<text x="561.0" y="613.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">tiles, SRAM GDN,</text>
+<text x="561.0" y="624.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">fused FP16 HC</text>
+<circle cx="681.8" cy="463.8" r="5.0" fill="#0d1117" stroke="#3fb950" stroke-width="2.6"/>
+<text x="681.8" y="453.8" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">53.4</text>
+<text x="681.8" y="577.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v5</text>
+<text x="681.8" y="590.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">FP16 router, fused</text>
+<text x="681.8" y="601.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">HC combine+norm,</text>
+<text x="681.8" y="613.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">wide/split-K GEMV,</text>
+<text x="681.8" y="624.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">GPU argmax</text>
+<circle cx="802.5" cy="465.7" r="5.0" fill="#0d1117" stroke="#3fb950" stroke-width="2.6"/>
+<text x="802.5" y="455.7" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">52.4</text>
+<text x="802.5" y="577.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v6</text>
+<text x="802.5" y="590.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX 32x64 Q2 MoE,</text>
+<text x="802.5" y="601.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">dual SRAM buffers,</text>
+<text x="802.5" y="613.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">FP16 slots, B=256</text>
+<circle cx="923.2" cy="465.2" r="5.0" fill="#0d1117" stroke="#3fb950" stroke-width="2.6"/>
+<text x="923.2" y="455.2" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">52.7</text>
+<text x="923.2" y="577.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v7</text>
+<text x="923.2" y="590.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Register-pinned</text>
+<text x="923.2" y="601.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">16-chunk GDN, NAX</text>
+<text x="923.2" y="613.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">K=64 MoE, fused</text>
+<text x="923.2" y="624.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">batch HC</text>
+<circle cx="1044.0" cy="465.2" r="5.0" fill="#0d1117" stroke="#3fb950" stroke-width="2.6"/>
+<text x="1044.0" y="455.2" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">52.7</text>
+<text x="1044.0" y="577.0" text-anchor="middle" fill="#3fb950" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v8</text>
+<text x="1044.0" y="590.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Hybrid 64x64x32 +</text>
+<text x="1044.0" y="601.5" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">32x32x64 char2 NAX,</text>
+<text x="1044.0" y="613.0" text-anchor="middle" fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">16x64x64 Q2 MoE</text>
+  <rect x="20" y="656" width="1080" height="260" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="38" y="679" fill="#f0f6fc" font-size="12" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Iteration Log (exact optimization per point)</text>
+<rect x="38" y="688" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
+<text x="52" y="700" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v0</text>
+<text x="76" y="700" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Initial bare-metal Metal 4 single-token engine baseline</text>
+<text x="1082" y="700" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">39.5 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">42.0 tok/s read</tspan></text>
+<rect x="38" y="712" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
+<text x="52" y="724" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v1</text>
+<text x="76" y="724" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">M5 NAX batched prefill, expert-grouped MoE, GCD Engram</text>
+<text x="1082" y="724" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">40.8 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">148.5 tok/s read</tspan></text>
+<rect x="38" y="736" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
+<text x="52" y="748" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v2</text>
+<text x="76" y="748" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Multi-core MoE router, coalesced fused HC, L1 MoE</text>
+<text x="1082" y="748" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">51.0 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">161.1 tok/s read</tspan></text>
+<rect x="38" y="760" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
+<text x="52" y="772" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v3</text>
+<text x="76" y="772" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">64x32 M5 NAX tiles, NAX router, half4 grouped MoE</text>
+<text x="1082" y="772" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">50.1 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">171.7 tok/s read</tspan></text>
+<rect x="38" y="784" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
+<text x="52" y="796" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v4</text>
+<text x="76" y="796" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX cooperative_tensor tiles, SRAM GDN, fused FP16 HC</text>
+<text x="1082" y="796" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">47.6 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">219.8 tok/s read</tspan></text>
+<rect x="38" y="808" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
+<text x="52" y="820" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v5</text>
+<text x="76" y="820" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">FP16 router, fused HC combine+norm, wide/split-K GEMV, GPU argmax</text>
+<text x="1082" y="820" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">53.4 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">227.4 tok/s read</tspan></text>
+<rect x="38" y="832" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
+<text x="52" y="844" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v6</text>
+<text x="76" y="844" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">NAX 32x64 Q2 MoE, dual SRAM buffers, FP16 slots, B=256</text>
+<text x="1082" y="844" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">52.4 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">305.6 tok/s read</tspan></text>
+<rect x="38" y="856" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
+<text x="52" y="868" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v7</text>
+<text x="76" y="868" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Register-pinned 16-chunk GDN, NAX K=64 MoE, fused batch HC</text>
+<text x="1082" y="868" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">52.7 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">337.8 tok/s read</tspan></text>
+<rect x="38" y="880" width="28" height="17" rx="5" fill="#21262d" stroke="#30363d"/>
+<text x="52" y="892" text-anchor="middle" fill="#f0f6fc" font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">v8</text>
+<text x="76" y="892" fill="#c9d1d9" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Hybrid 64x64x32 + 32x32x64 char2 NAX, 16x64x64 Q2 MoE</text>
+<text x="1082" y="892" text-anchor="end" fill="#8b949e" font-size="11" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><tspan fill="#3fb950" font-weight="700">52.7 tok/s write</tspan>  ·  <tspan fill="#58a6ff" font-weight="700">388.4 tok/s read</tspan></text>
 </svg>

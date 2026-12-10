@@ -47,7 +47,7 @@ def render_panel(
     while ymax < max(vals) * 1.12:
         ymax += step
 
-    pad_l, pad_r, pad_t, pad_b = 54, 42, 54, 78
+    pad_l, pad_r, pad_t, pad_b = 58, 56, 54, 82
     pw = w - pad_l - pad_r
     ph = h - pad_t - pad_b
     px0 = x0 + pad_l
@@ -59,7 +59,7 @@ def render_panel(
         f'fill="#161b22" stroke="#30363d" stroke-width="1"/>'
     )
 
-    best = vals[-1]
+    best = max(vals) if vals else 0.0
     base = vals[0]
     gain = ((best / base) - 1.0) * 100.0 if base > 0 else 0.0
     gain_str = f"+{gain:.1f}%" if gain > 0.05 else "baseline"
@@ -121,30 +121,30 @@ def render_panel(
             f'stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>'
         )
 
-    wrap_w = max(13, min(20, int((pw / max(n - 1, 1)) / 5.4))) if n > 1 else 24
+    wrap_w = max(14, min(22, int((pw / max(n - 1, 1)) / 5.8))) if n > 1 else 26
     for i, (cx, cy, v, e) in enumerate(pts):
         out.append(
-            f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="4.8" fill="#0d1117" '
-            f'stroke="{color}" stroke-width="2.5"/>'
+            f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="5.0" fill="#0d1117" '
+            f'stroke="{color}" stroke-width="2.6"/>'
         )
         out.append(
             f'<text x="{cx:.1f}" y="{cy - 10:.1f}" text-anchor="middle" fill="#f0f6fc" '
             f'font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
             f'{v:.1f}</text>'
         )
-        # Version tag + wrapped short change description directly under each point
+        # Version tag + wrapped 5-10 word change description directly under each point
         tag = f"v{e['iter']}"
         out.append(
-            f'<text x="{cx:.1f}" y="{py0 + ph + 16:.1f}" text-anchor="middle" fill="{color}" '
+            f'<text x="{cx:.1f}" y="{py0 + ph + 17:.1f}" text-anchor="middle" fill="{color}" '
             f'font-size="10.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
             f'{esc(tag)}</text>'
         )
         desc = e.get("short_desc", e.get("label", ""))
-        lines = textwrap.wrap(desc, width=wrap_w)[:3]
+        lines = textwrap.wrap(desc, width=wrap_w)[:4]
         for li, line in enumerate(lines):
             out.append(
-                f'<text x="{cx:.1f}" y="{py0 + ph + 29 + li * 11.5:.1f}" text-anchor="middle" '
-                f'fill="#8b949e" font-size="9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
+                f'<text x="{cx:.1f}" y="{py0 + ph + 30 + li * 11.5:.1f}" text-anchor="middle" '
+                f'fill="#8b949e" font-size="9.2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
                 f'{esc(line)}</text>'
             )
 
@@ -190,10 +190,14 @@ def main():
     with open(HIST_PATH, "r", encoding="utf-8") as f:
         entries = json.load(f)
 
-    W = 1000
-    panel_h = 336
-    log_svg, log_h = render_changelog(entries, 20, 68 + panel_h + 14, W - 40)
-    H = int(68 + panel_h + 14 + log_h + 18)
+    W = 1120
+    panel_w = W - 40
+    panel_h = 280
+    y_p1 = 68
+    y_p2 = y_p1 + panel_h + 14
+    y_log = y_p2 + panel_h + 14
+    log_svg, log_h = render_changelog(entries, 20, y_log, panel_w)
+    H = int(y_log + log_h + 18)
 
     svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">
   <defs>
@@ -207,10 +211,10 @@ def main():
     </linearGradient>
   </defs>
   <rect width="{W}" height="{H}" rx="14" fill="#0d1117"/>
-  <text x="24" y="32" fill="#f0f6fc" font-size="17" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Qwen4-35B-A3B (+ 20B Engram) on Apple M5 16GB — Optimization Progress</text>
-  <text x="24" y="50" fill="#8b949e" font-size="11.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Bare-metal C + Metal 4 (MSL 4.0) · Warm 148-token prefill &amp; 96-token decode · 10.0 GB Metal GPU · 0 MB Engram RAM (F_NOCACHE NVMe)</text>
-  {render_panel(entries, "decode_tps", "Writing Speed (Decode)", "Autoregressive generation (tok/s)", "#3fb950", "gradDecode", 20, 68, 472, panel_h)}
-  {render_panel(entries, "prefill_tps", "Reading Speed (Prefill)", "Warm 148-token prompt via M5 NAX (tok/s)", "#58a6ff", "gradPrefill", 508, 68, 472, panel_h)}
+  <text x="24" y="32" fill="#f0f6fc" font-size="18" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Qwen4-35B-A3B (+ 20B Engram) on Apple M5 16GB — Optimization Progress</text>
+  <text x="24" y="50" fill="#8b949e" font-size="11.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Bare-metal C + Metal 4 (MSL 4.0) · Warm 148-token prefill &amp; 96-token decode · 10.1 GB Metal GPU · 0 MB Engram RAM (F_NOCACHE NVMe)</text>
+  {render_panel(entries, "prefill_tps", "Reading Speed (Prefill)", "Warm 148-token prompt via M5 GPU Neural Accelerators (tok/s)", "#58a6ff", "gradPrefill", 20, y_p1, panel_w, panel_h)}
+  {render_panel(entries, "decode_tps", "Writing Speed (Decode)", "Autoregressive token generation (tok/s)", "#3fb950", "gradDecode", 20, y_p2, panel_w, panel_h)}
   {log_svg}
 </svg>
 '''

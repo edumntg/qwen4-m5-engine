@@ -70,5 +70,14 @@
     "prefill_tps": 337.8,
     "gpu_gb": 10.14,
     "engram_ms_per_tok": 0.27
+  },
+  {
+    "iter": 8,
+    "label": "v8 HybridNAX",
+    "short_desc": "Hybrid 64x64x32 + 32x32x64 char2 NAX, 16x64x64 Q2 MoE",
+    "decode_tps": 52.67,
+    "prefill_tps": 388.4,
+    "gpu_gb": 10.14,
+    "engram_ms_per_tok": 0.26
   }
 ]

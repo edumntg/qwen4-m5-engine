@@ -552,7 +552,7 @@ int main() {
                 for (uint32_t i = 0; i < B * 8 * 2048; ++i) sout_gpu[i] = (float)sh[i];
                 float dgu = max_abs_diff(int_gpu, int_ref, B * 8 * 512);
                 float ddn = max_abs_diff(sout_gpu, sout_ref, B * 8 * 2048);
-                printf("[%s] moe_grouped_nax (32x64x64 M5 NAX Q2_G128): inter_diff=%.6f down_diff=%.6f\n",
+                printf("[%s] moe_grouped_nax (16x64x64 M5 NAX Q2_G128): inter_diff=%.6f down_diff=%.6f\n",
                        (dgu < 1e-2f && ddn < 1e-2f) ? "PASS" : "FAIL", dgu, ddn);
                 free(int_gpu); free(sout_gpu); free(int_ref); free(sout_ref);
                 if (dgu >= 1e-2f || ddn >= 1e-2f) return 1;
