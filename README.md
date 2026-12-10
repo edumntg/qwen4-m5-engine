@@ -4,16 +4,20 @@ A bare-metal **C / Objective-C++ + Metal 4 (MSL 4.0)** LLM inference engine writ
 
 No `llama.cpp`, no `MLX`, no `Core ML`, no `PyTorch` at runtime — just bare-metal Metal 4 kernels compiled directly via macOS 26 Command Line Tools (no full Xcode install required).
 
+## Optimization Progress
+
+![Optimization Progress](docs/perf_progress.svg)
+
 ## Measured Performance (Apple M5 MacBook Air, 16 GB RAM, macOS 26.6)
 
 | Metric | Measured Result |
 | :--- | :--- |
 | **Model** | Qwen4-35B-A3B + 20B Engram (~55B active+table params, ~3B active/tok) |
-| **Reading (Warm Batched Prefill, 148 tok)** | **148.5 tok/s** (996.8 ms via M5 GPU Neural Accelerators + expert-grouped MoE) |
-| **Writing (Autoregressive Decode)** | **40.8 – 42.8 tok/s** |
-| **Metal GPU Memory Allocated** | **10.02 – 10.05 GB** (fits inside M5's 11.84 GB working set, zero swap) |
+| **Reading (Warm Batched Prefill, 148 tok)** | **161.1 tok/s** (918.8 ms via M5 GPU Neural Accelerators + expert-grouped MoE) |
+| **Writing (Autoregressive Decode)** | **50.95 tok/s** |
+| **Metal GPU Memory Allocated** | **10.05 GB** (fits inside M5's 11.84 GB working set, zero swap) |
 | **Host Process RSS** | **0.07 GB** |
-| **20B Engram Table (11.52 GB `IQ4_NL`)** | **0 MB RAM** — streamed directly from NVMe (`F_NOCACHE` + parallel GCD `pread`, ~0.34 ms/tok overlapped with Layer 0) |
+| **20B Engram Table (11.52 GB `IQ4_NL`)** | **0 MB RAM** — streamed directly from NVMe (`F_NOCACHE` + parallel GCD `pread`, ~0.27 ms/tok overlapped with Layer 0) |
 
 ## Architecture & M5-Specific Design
 

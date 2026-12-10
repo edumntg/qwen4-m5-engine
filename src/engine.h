@@ -57,6 +57,9 @@ const float *q4_engine_prefill(q4_engine_t *eng,
 // Advise macOS to warm weight pages into unified memory (eliminates first-token cold mmap faults)
 void q4_engine_warmup_pages(q4_engine_t *eng);
 
+// Detailed per-stage GPU profiler for 1-token decode and 128-token batched prefill
+void q4_engine_profile(q4_engine_t *eng);
+
 // Sample next token ID from logits[Q4_VOCAB_SIZE]
 int32_t q4_sample_token(const float *logits, const q4_gen_params_t *params, uint64_t *rng_state);
 

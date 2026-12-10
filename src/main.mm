@@ -29,7 +29,8 @@ static void print_usage(const char *prog) {
         "  --ctx <int>  Max QSA KV context length (default: 4096)\n"
         "  --raw        Do not wrap prompt in Qwen4 chat template\n"
         "  --no-think   Append empty <think></think> block for fast direct answers\n"
-        "  --bench      Run a warm 128-token prefill + 64-token decode benchmark\n",
+        "  --bench      Run a warm 128-token prefill + 64-token decode benchmark\n"
+        "  --profile    Run detailed per-component GPU stage profiler\n",
         prog);
 }
 
@@ -40,6 +41,7 @@ int main(int argc, char **argv) {
     int raw_mode = 0;
     int no_think = 1;
     int bench_mode = 0;
+    int profile_mode = 0;
 
     q4_gen_params_t gp = {
         .temperature    = 0.6f,
@@ -63,6 +65,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--think") == 0) no_think = 0;
         else if (strcmp(argv[i], "--no-think") == 0) no_think = 1;
         else if (strcmp(argv[i], "--bench") == 0) bench_mode = 1;
+        else if (strcmp(argv[i], "--profile") == 0) profile_mode = 1;
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]); return 0;
         }
@@ -75,6 +78,13 @@ int main(int argc, char **argv) {
 
     q4_engine_t *eng = q4_engine_create(model_dir, metal_src, gp.max_ctx);
     if (!eng) return 1;
+
+    if (profile_mode) {
+        q4_engine_profile(eng);
+        q4_engine_destroy(eng);
+        q4_tokenizer_free(&tok);
+        return 0;
+    }
 
     if (bench_mode) {
         const char *long_prompt =

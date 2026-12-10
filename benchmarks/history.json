@@ -1,0 +1,29 @@
+[
+  {
+    "iter": 0,
+    "label": "v0 Initial",
+    "short_desc": "Initial bare-metal Metal 4 single-token engine baseline",
+    "decode_tps": 39.54,
+    "prefill_tps": 42.0,
+    "gpu_gb": 9.99,
+    "engram_ms_per_tok": 2.67
+  },
+  {
+    "iter": 1,
+    "label": "v1 NAX+MoE",
+    "short_desc": "M5 NAX batched prefill, expert-grouped MoE, GCD Engram",
+    "decode_tps": 40.82,
+    "prefill_tps": 148.5,
+    "gpu_gb": 10.05,
+    "engram_ms_per_tok": 0.34
+  },
+  {
+    "iter": 2,
+    "label": "v2 Router+HC",
+    "short_desc": "Multi-core MoE router, coalesced fused HC, L1 MoE",
+    "decode_tps": 50.95,
+    "prefill_tps": 161.1,
+    "gpu_gb": 10.05,
+    "engram_ms_per_tok": 0.27
+  }
+]

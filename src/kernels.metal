@@ -107,7 +107,7 @@ kernel void gemv_q8_0(
     }
 }
 
-// Q4_0 GEMV: y[N] = scale * W[N, K] * x[K] (1 row/simdgroup, float4 vectorized, factored scale)
+// Q4_0 GEMV: y[N] = scale * W[N, K] * x[K] (1 row/simdgroup, coalesced float4, low register pressure)
 kernel void gemv_q4_0(
     device const uint8_t *W     [[buffer(0)]],
     device const float   *x     [[buffer(1)]],
@@ -424,6 +424,107 @@ kernel void hc_gate_collapse(
         acc = fma(xn[idx], fast_sigmoid(gate[idx]), acc);
     }
     mixed[j] = acc * 0.25f;
+}
+
+// FUSED COALESCED HC SiLU(lo[256]) + W_up(Q4_0, 256->8192) + Sigmoid Gate + 4-Stream Mean Collapse!
+// All 32 lanes of each simdgroup read 4 CONTIGUOUS rows (j0..j0+3) of stream c (100% coalesced L1/L2 lines!),
+// looping c = 0..3 in registers with 100% lane utilization (8 lanes/row x 4 contiguous rows = 32 lanes).
+// Dispatch: (2048 / 16 = 128) threadgroups x 128 threads (4 simdgroups x 4 contiguous j's = 16 j's / TG)
+kernel void hc_up_gate_collapse_q4(
+    device const float   *lo_in  [[buffer(0)]], // [256] (pre-SiLU, already scaled by 0.25)
+    device const uint8_t *w_up   [[buffer(1)]], // [8192, 256] Q4_0 (8 blocks * 18B = 144B / row)
+    device const float   *xn     [[buffer(2)]], // [8192]
+    device float         *mixed  [[buffer(3)]], // [2048]
+    uint tgid                    [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint simd_lane               [[thread_index_in_simdgroup]],
+    uint simd_id                 [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float s_lo[256];
+    s_lo[tid]       = fast_silu(lo_in[tid]);
+    s_lo[tid + 128] = fast_silu(lo_in[tid + 128]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4 contiguous output columns per simdgroup (8 lanes per column -> 8 Q4_0 blocks of K=256!)
+    uint local_r = simd_lane >> 3; // 0..3 contiguous rows
+    uint b       = simd_lane & 7u; // 0..7 block index
+    uint j       = (tgid * 4 + simd_id) * 4 + local_r;
+    if (j >= Q4_HIDDEN) return;
+
+    threadgroup const float4 *xb = (threadgroup const float4 *)(s_lo + (b << 5));
+    float4 xl0 = xb[0], xl1 = xb[1], xl2 = xb[2], xl3 = xb[3];
+    float4 xh0 = xb[4], xh1 = xb[5], xh2 = xb[6], xh3 = xb[7];
+    float sx = ((xl0.x+xl0.y+xl0.z+xl0.w) + (xl1.x+xl1.y+xl1.z+xl1.w) +
+                (xl2.x+xl2.y+xl2.z+xl2.w) + (xl3.x+xl3.y+xl3.z+xl3.w)) +
+               ((xh0.x+xh0.y+xh0.z+xh0.w) + (xh1.x+xh1.y+xh1.z+xh1.w) +
+                (xh2.x+xh2.y+xh2.z+xh2.w) + (xh3.x+xh3.y+xh3.z+xh3.w));
+
+    float acc4 = 0.0f;
+    for (uint c = 0; c < Q4_HC; ++c) {
+        uint row = c * Q4_HIDDEN + j;
+        device const block_q4_0 *blk = (device const block_q4_0 *)(w_up + ((ulong)row * 8UL + (ulong)b) * 18UL);
+        float sq = 0.0f;
+        {
+            uint8_t a0=blk->qs[0],a1=blk->qs[1],a2=blk->qs[2],a3=blk->qs[3];
+            sq += dot(float4(a0&15u,a1&15u,a2&15u,a3&15u), xl0) + dot(float4(a0>>4,a1>>4,a2>>4,a3>>4), xh0);
+            uint8_t b0=blk->qs[4],b1=blk->qs[5],b2=blk->qs[6],b3=blk->qs[7];
+            sq += dot(float4(b0&15u,b1&15u,b2&15u,b3&15u), xl1) + dot(float4(b0>>4,b1>>4,b2>>4,b3>>4), xh1);
+            uint8_t c0=blk->qs[8],c1=blk->qs[9],c2=blk->qs[10],c3=blk->qs[11];
+            sq += dot(float4(c0&15u,c1&15u,c2&15u,c3&15u), xl2) + dot(float4(c0>>4,c1>>4,c2>>4,c3>>4), xh2);
+            uint8_t d0=blk->qs[12],d1=blk->qs[13],d2=blk->qs[14],d3=blk->qs[15];
+            sq += dot(float4(d0&15u,d1&15u,d2&15u,d3&15u), xl3) + dot(float4(d0>>4,d1>>4,d2>>4,d3>>4), xh3);
+        }
+        float part = float(blk->d) * (sq - 8.0f * sx);
+        part += simd_shuffle_xor(part, 4);
+        part += simd_shuffle_xor(part, 2);
+        part += simd_shuffle_xor(part, 1);
+        if (b == 0) {
+            acc4 = fma(xn[row], fast_sigmoid(part), acc4);
+        }
+    }
+    if (b == 0) {
+        mixed[j] = acc4 * 0.25f;
+    }
+}
+
+// Same coalesced fused kernel for output_hc_up (Q8_0)
+kernel void hc_up_gate_collapse_q8(
+    device const float   *lo_in  [[buffer(0)]], // [256]
+    device const uint8_t *w_up   [[buffer(1)]], // [8192, 256] Q8_0
+    device const float   *xn     [[buffer(2)]], // [8192]
+    device float         *mixed  [[buffer(3)]], // [2048]
+    uint tgid                    [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint simd_lane               [[thread_index_in_simdgroup]],
+    uint simd_id                 [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float s_lo[256];
+    s_lo[tid]       = fast_silu(lo_in[tid]);
+    s_lo[tid + 128] = fast_silu(lo_in[tid + 128]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint local_r = simd_lane >> 3;
+    uint b       = simd_lane & 7u;
+    uint j       = (tgid * 4 + simd_id) * 4 + local_r;
+    if (j >= Q4_HIDDEN) return;
+
+    threadgroup const float4 *xb = (threadgroup const float4 *)(s_lo + (b << 5));
+    float acc4 = 0.0f;
+    for (uint c = 0; c < Q4_HC; ++c) {
+        uint row = c * Q4_HIDDEN + j;
+        device const block_q8_0 *blk = (device const block_q8_0 *)(w_up + ((ulong)row * 8UL + (ulong)b) * 34UL);
+        float s = 0.0f;
+        for (uint g = 0; g < 8; ++g) {
+            uint k = g << 2;
+            s += dot(float4(blk->qs[k+0], blk->qs[k+1], blk->qs[k+2], blk->qs[k+3]), xb[g]);
+        }
+        float part = float(blk->d) * s;
+        part += simd_shuffle_xor(part, 4);
+        part += simd_shuffle_xor(part, 2);
+        part += simd_shuffle_xor(part, 1);
+        if (b == 0) acc4 = fma(xn[row], fast_sigmoid(part), acc4);
+    }
+    if (b == 0) mixed[j] = acc4 * 0.25f;
 }
 
 // Scatter block_out[2048] back into all 4 HC residual streams:
@@ -949,74 +1050,87 @@ kernel void qsa_attention_gated(
 // 6. Fused Single-Dispatch MoE Layer Kernels (Trick #1: On-Chip SRAM Fusion)
 // ============================================================================
 
-// Step 1: Fused Router GEMV (2048->256) + Softmax + Top-8 Selection + Renorm + Shared Gate
-// Dispatch: 1 threadgroup x 256 threads (each thread owns 1 of 256 experts!)
-kernel void moe_router_topk(
+// Step 1A: High-Occupancy Multi-Core Router GEMV (256 experts + 1 shared gate across ALL 10 M5 GPU cores!)
+// Dispatch: 65 threadgroups x 128 threads (tg 0..63 = 256 experts, 4/TG; tg 64 = shared gate)
+kernel void moe_router_gemv(
     device const float *x          [[buffer(0)]], // [2048]
     device const float *w_router   [[buffer(1)]], // [256, 2048] F32
     device const float *w_sh_gate  [[buffer(2)]], // [2048] F32
-    device uint        *top_ids    [[buffer(3)]], // [8]
-    device float       *top_w      [[buffer(4)]], // [9] (0..7 = routed weights, 8 = shared gate)
-    uint tid                       [[thread_index_in_threadgroup]])
+    device float       *logits_out [[buffer(3)]], // [257] (0..255 router logits, 256 shared gate logit)
+    uint tgid                      [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
-    // Pin x[2048] in threadgroup SRAM (8 KB)
-    threadgroup float sx[2048];
-    for (uint j = tid; j < 2048; j += 256) sx[j] = x[j];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Each thread computes dot(w_router[tid], sx)
-    device const float *wr = w_router + (ulong)tid * 2048UL;
-    float logit = 0.0f;
-    for (uint j = 0; j < 2048; j += 4) {
-        logit = fma(wr[j + 0], sx[j + 0], logit);
-        logit = fma(wr[j + 1], sx[j + 1], logit);
-        logit = fma(wr[j + 2], sx[j + 2], logit);
-        logit = fma(wr[j + 3], sx[j + 3], logit);
+    device const float4 *x4 = (device const float4 *)x;
+    if (tgid < 64) {
+        uint e = tgid * 4 + simd_id;
+        device const float4 *wr4 = (device const float4 *)(w_router + (ulong)e * 2048UL);
+        float acc = 0.0f;
+        for (uint i = simd_lane; i < 512; i += 32) {
+            acc += dot(wr4[i], x4[i]);
+        }
+        acc = simd_sum(acc);
+        if (simd_lane == 0) logits_out[e] = acc;
+    } else if (simd_id == 0) {
+        device const float4 *ws4 = (device const float4 *)w_sh_gate;
+        float acc = 0.0f;
+        for (uint i = simd_lane; i < 512; i += 32) {
+            acc += dot(ws4[i], x4[i]);
+        }
+        acc = simd_sum(acc);
+        if (simd_lane == 0) logits_out[256] = acc;
     }
+}
 
-    threadgroup float logits[256];
-    logits[tid] = logit;
+// Step 1B: Softmax + Top-8 Selection + Renorm + Shared Gate Sigmoid (1 threadgroup x 256 threads)
+kernel void moe_router_select(
+    device const float *logits_in [[buffer(0)]], // [257]
+    device uint        *top_ids   [[buffer(1)]], // [8]
+    device float       *top_w     [[buffer(2)]], // [9]
+    uint tid                      [[thread_index_in_threadgroup]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float probs[256];
+    threadgroup float tg_red[8];
+
+    float val = logits_in[tid];
+    float mx = simd_max(val);
+    if (simd_lane == 0) tg_red[simd_id] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float max_l = max(max(max(tg_red[0], tg_red[1]), max(tg_red[2], tg_red[3])),
+                      max(max(tg_red[4], tg_red[5]), max(tg_red[6], tg_red[7])));
+
+    float ex = exp(val - max_l);
+    float sm = simd_sum(ex);
+    if (simd_lane == 0) tg_red[simd_id] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_s = 1.0f / (tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3] +
+                          tg_red[4] + tg_red[5] + tg_red[6] + tg_red[7]);
+    probs[tid] = ex * inv_s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0) {
-        // Stable softmax over 256 logits
-        float max_l = logits[0];
-        for (uint e = 1; e < 256; ++e) max_l = max(max_l, logits[e]);
-        float sum_e = 0.0f;
-        for (uint e = 0; e < 256; ++e) {
-            logits[e] = exp(logits[e] - max_l);
-            sum_e += logits[e];
-        }
-        float inv_sum = 1.0f / sum_e;
-        for (uint e = 0; e < 256; ++e) logits[e] *= inv_sum;
-
-        // Top-8 selection + renormalization (norm_topk_prob = true)
         float sel_sum = 0.0f;
         for (uint k = 0; k < Q4_TOP_K; ++k) {
-            float best_p = -1.0f;
-            uint  best_e = 0;
+            float best_p = -1.0f; uint best_e = 0;
             for (uint e = 0; e < 256; ++e) {
-                if (logits[e] > best_p) { best_p = logits[e]; best_e = e; }
+                if (probs[e] > best_p) { best_p = probs[e]; best_e = e; }
             }
             top_ids[k] = best_e;
             top_w[k]   = best_p;
             sel_sum   += best_p;
-            logits[best_e] = -2.0f;
+            probs[best_e] = -2.0f;
         }
         float inv_sel = 1.0f / max(sel_sum, 1e-12f);
         for (uint k = 0; k < Q4_TOP_K; ++k) top_w[k] *= inv_sel;
-
-        // Shared expert gate: sigmoid(dot(w_sh_gate, sx))
-        float sg = 0.0f;
-        for (uint j = 0; j < 2048; ++j) sg = fma(w_sh_gate[j], sx[j], sg);
-        top_w[8] = fast_sigmoid(sg);
+        top_w[8] = fast_sigmoid(logits_in[256]);
     }
 }
 
 // Step 2: Fused Gate + Up + SwiGLU for ALL 8 Routed Experts (Q2_G128) + 1 Shared Expert (Q4_0)
-// Keeps x[2048] pinned in 8 KB threadgroup SRAM; dequantizes Q2_G128 straight in registers!
-// Dispatch: (512 / 4 = 128) threadgroups in X, 9 in Y (0..7 = routed experts, 8 = shared expert),
-//           128 threads/threadgroup (4 simdgroups = 4 output rows per threadgroup)
+// Zero threadgroup SRAM allocation -> maximum M5 GPU occupancy! x[2048] (8 KB) hits M5 L1 cache directly.
+// Dispatch: (512 / 4 = 128) threadgroups in X, 9 in Y, 128 threads/TG
 kernel void moe_fused_gate_up_swiglu(
     device const float   *x          [[buffer(0)]], // [2048]
     device const uint8_t *w_gate_exp [[buffer(1)]], // [256, 512, 2048] Q2_G128
@@ -1026,72 +1140,54 @@ kernel void moe_fused_gate_up_swiglu(
     device const uint    *top_ids    [[buffer(5)]], // [8]
     device float         *inter      [[buffer(6)]], // [9, 512]
     uint2 tgid                       [[threadgroup_position_in_grid]],
-    uint  tid                        [[thread_index_in_threadgroup]],
     uint  simd_lane                  [[thread_index_in_simdgroup]],
     uint  simd_id                    [[simdgroup_index_in_threadgroup]])
 {
-    // Pin x[2048] in 8 KB on-chip SRAM
-    threadgroup float sx[2048];
-    for (uint j = tid; j < 2048; j += 128) sx[j] = x[j];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint row    = tgid.x * 4 + simd_id; // 0..511
-    uint slot   = tgid.y;               // 0..7 routed, 8 shared
+    uint row  = tgid.x * 4 + simd_id;
+    uint slot = tgid.y;
     if (row >= Q4_MOE_INTER) return;
 
+    device const float4 *x4 = (device const float4 *)x;
     float g_acc = 0.0f;
     float u_acc = 0.0f;
 
     if (slot < Q4_TOP_K) {
-        // Routed expert: Q2_G128 (16 blocks of 128 weights per 2048-element row; 36 bytes/block)
         uint exp_id = top_ids[slot];
-        ulong row_stride = 16UL * 36UL; // 576 bytes per row
-        ulong exp_off    = ((ulong)exp_id * 512UL + (ulong)row) * row_stride;
-
+        ulong exp_off = ((ulong)exp_id * 512UL + (ulong)row) * (16UL * 36UL);
         device const block_q2_g128 *bg = (device const block_q2_g128 *)(w_gate_exp + exp_off);
         device const block_q2_g128 *bu = (device const block_q2_g128 *)(w_up_exp   + exp_off);
 
-        // Each of the 32 lanes handles byte `simd_lane` (4 weights) across all 16 blocks!
-        uint base_j = simd_lane * 4;
+        #pragma unroll 4
         for (uint b = 0; b < 16; ++b) {
-            uint off_x = b * 128 + base_j;
-            float x0 = sx[off_x + 0];
-            float x1 = sx[off_x + 1];
-            float x2 = sx[off_x + 2];
-            float x3 = sx[off_x + 3];
-            float xsum = (x0 + x1) + (x2 + x3);
+            float4 xv = x4[b * 32 + simd_lane];
+            float xsum = (xv.x + xv.y) + (xv.z + xv.w);
 
             uint8_t qg = bg[b].qs[simd_lane];
-            float gq = fma(float((qg >> 0) & 3u), x0,
-                       fma(float((qg >> 2) & 3u), x1,
-                       fma(float((qg >> 4) & 3u), x2,
-                           float((qg >> 6) & 3u) * x3)));
+            float gq = dot(float4((qg >> 0) & 3u, (qg >> 2) & 3u, (qg >> 4) & 3u, (qg >> 6) & 3u), xv);
             g_acc = fma(float(bg[b].d), gq, fma(float(bg[b].m), xsum, g_acc));
 
             uint8_t qu = bu[b].qs[simd_lane];
-            float uq = fma(float((qu >> 0) & 3u), x0,
-                       fma(float((qu >> 2) & 3u), x1,
-                       fma(float((qu >> 4) & 3u), x2,
-                           float((qu >> 6) & 3u) * x3)));
+            float uq = dot(float4((qu >> 0) & 3u, (qu >> 2) & 3u, (qu >> 4) & 3u, (qu >> 6) & 3u), xv);
             u_acc = fma(float(bu[b].d), uq, fma(float(bu[b].m), xsum, u_acc));
         }
     } else {
-        // Shared expert: Q4_0 (64 blocks of 32 weights per 2048-element row; 18 bytes/block)
         ulong row_off = (ulong)row * 64UL * 18UL;
         device const block_q4_0 *bg = (device const block_q4_0 *)(w_gate_sh + row_off);
         device const block_q4_0 *bu = (device const block_q4_0 *)(w_up_sh   + row_off);
 
         for (uint b = simd_lane; b < 64; b += 32) {
-            uint off_x = b << 5;
+            device const float4 *xb = x4 + (b << 3);
             float gsq = 0.0f, usq = 0.0f, sx_sum = 0.0f;
-            for (uint j = 0; j < 16; ++j) {
-                float x0 = sx[off_x + j];
-                float x1 = sx[off_x + j + 16];
-                sx_sum += x0 + x1;
-                uint8_t qg = bg[b].qs[j];
-                uint8_t qu = bu[b].qs[j];
-                gsq = fma(float(qg & 0x0Fu), x0, fma(float(qg >> 4), x1, gsq));
-                usq = fma(float(qu & 0x0Fu), x0, fma(float(qu >> 4), x1, usq));
+            for (uint g = 0; g < 4; ++g) {
+                float4 xl = xb[g], xh = xb[g + 4];
+                sx_sum += (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                uint j = g << 2;
+                uint8_t g0=bg[b].qs[j+0], g1=bg[b].qs[j+1], g2=bg[b].qs[j+2], g3=bg[b].qs[j+3];
+                gsq += dot(float4(g0&15u, g1&15u, g2&15u, g3&15u), xl)
+                     + dot(float4(g0>>4,  g1>>4,  g2>>4,  g3>>4),  xh);
+                uint8_t u0=bu[b].qs[j+0], u1=bu[b].qs[j+1], u2=bu[b].qs[j+2], u3=bu[b].qs[j+3];
+                usq += dot(float4(u0&15u, u1&15u, u2&15u, u3&15u), xl)
+                     + dot(float4(u0>>4,  u1>>4,  u2>>4,  u3>>4),  xh);
             }
             g_acc = fma(float(bg[b].d), gsq - 8.0f * sx_sum, g_acc);
             u_acc = fma(float(bu[b].d), usq - 8.0f * sx_sum, u_acc);
@@ -1106,33 +1202,26 @@ kernel void moe_fused_gate_up_swiglu(
 }
 
 // Step 3: Fused Down-Projection + Weighted Reduction Across All 8 Routed + 1 Shared Expert
-// Pins ALL 9 x 512 intermediates (18 KB < 32 KB) inside M5 threadgroup SRAM!
-// Zero atomics, zero extra passes — writes final ffn_out[2048] ONCE.
-// Dispatch: (2048 / 4 = 512) threadgroups x 128 threads (4 simdgroups = 4 output rows/TG)
+// Zero threadgroup SRAM cap -> 4x higher GPU occupancy; inter[9*512] (18 KB) stays hot in M5 L1/L2!
+// Dispatch: (2048 / 4 = 512) threadgroups x 128 threads
 kernel void moe_fused_down_reduce(
     device const float   *inter      [[buffer(0)]], // [9, 512]
     device const uint8_t *w_down_exp [[buffer(1)]], // [256, 2048, 512] Q2_G128
     device const uint8_t *w_down_sh  [[buffer(2)]], // [2048, 512] Q4_0
     device const uint    *top_ids    [[buffer(3)]], // [8]
-    device const float   *top_w      [[buffer(4)]], // [9] (0..7 routed weights, 8 shared gate)
+    device const float   *top_w      [[buffer(4)]], // [9]
     device float         *out_2048   [[buffer(5)]], // [2048]
     uint tgid                        [[threadgroup_position_in_grid]],
-    uint tid                         [[thread_index_in_threadgroup]],
     uint simd_lane                   [[thread_index_in_simdgroup]],
     uint simd_id                     [[simdgroup_index_in_threadgroup]])
 {
-    // Pin ALL 9 x 512 = 4608 intermediates (18 KB) in M5 on-chip threadgroup SRAM!
-    threadgroup float s_inter[9 * 512];
-    for (uint i = tid; i < 9 * 512; i += 128) s_inter[i] = inter[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint row = tgid * 4 + simd_id; // 0..2047
+    uint row = tgid * 4 + simd_id;
     if (row >= Q4_HIDDEN) return;
 
+    device const float4 *i4 = (device const float4 *)inter;
     float total = 0.0f;
-    uint base_j = simd_lane * 4;
 
-    // 1. Accumulate 8 routed experts (Q2_G128: 4 blocks of 128 per 512-element row; 36 bytes/block)
+    // 1. Accumulate 8 routed experts (Q2_G128: 4 blocks of 128 per 512-element row)
     for (uint k = 0; k < Q4_TOP_K; ++k) {
         uint  exp_id = top_ids[k];
         float rw     = top_w[k];
@@ -1140,37 +1229,31 @@ kernel void moe_fused_down_reduce(
         device const block_q2_g128 *bd = (device const block_q2_g128 *)(w_down_exp + row_off);
 
         float acc = 0.0f;
-        uint s_base = k * 512;
+        uint i_base = k * 128 + simd_lane; // 512 floats = 128 float4s per expert
+        #pragma unroll
         for (uint b = 0; b < 4; ++b) {
-            uint ox = s_base + b * 128 + base_j;
-            float x0 = s_inter[ox + 0];
-            float x1 = s_inter[ox + 1];
-            float x2 = s_inter[ox + 2];
-            float x3 = s_inter[ox + 3];
-            float xsum = (x0 + x1) + (x2 + x3);
-
+            float4 xv = i4[i_base + b * 32];
+            float xsum = (xv.x + xv.y) + (xv.z + xv.w);
             uint8_t q = bd[b].qs[simd_lane];
-            float qx = fma(float((q >> 0) & 3u), x0,
-                       fma(float((q >> 2) & 3u), x1,
-                       fma(float((q >> 4) & 3u), x2,
-                           float((q >> 6) & 3u) * x3)));
+            float qx = dot(float4((q >> 0) & 3u, (q >> 2) & 3u, (q >> 4) & 3u, (q >> 6) & 3u), xv);
             acc = fma(float(bd[b].d), qx, fma(float(bd[b].m), xsum, acc));
         }
         total = fma(rw, acc, total);
     }
 
-    // 2. Accumulate 1 shared expert (Q4_0: 16 blocks of 32 per 512-element row; 18 bytes/block)
+    // 2. Accumulate 1 shared expert (Q4_0: 16 blocks of 32 per 512-element row)
     if (simd_lane < 16) {
         device const block_q4_0 *bs =
             (device const block_q4_0 *)(w_down_sh + (ulong)row * 16UL * 18UL);
-        uint ox = 8 * 512 + (simd_lane << 5);
+        device const float4 *xb = i4 + (8 * 128) + (simd_lane << 3);
         float sq = 0.0f, sx_sum = 0.0f;
-        for (uint j = 0; j < 16; ++j) {
-            float x0 = s_inter[ox + j];
-            float x1 = s_inter[ox + j + 16];
-            sx_sum += x0 + x1;
-            uint8_t q = bs[simd_lane].qs[j];
-            sq = fma(float(q & 0x0Fu), x0, fma(float(q >> 4), x1, sq));
+        for (uint g = 0; g < 4; ++g) {
+            float4 xl = xb[g], xh = xb[g + 4];
+            sx_sum += (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+            uint j = g << 2;
+            uint8_t a0=bs[simd_lane].qs[j+0], a1=bs[simd_lane].qs[j+1], a2=bs[simd_lane].qs[j+2], a3=bs[simd_lane].qs[j+3];
+            sq += dot(float4(a0&15u, a1&15u, a2&15u, a3&15u), xl)
+                + dot(float4(a0>>4,  a1>>4,  a2>>4,  a3>>4),  xh);
         }
         total = fma(top_w[8] * float(bs[simd_lane].d), sq - 8.0f * sx_sum, total);
     }
