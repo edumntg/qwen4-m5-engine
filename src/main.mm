@@ -120,7 +120,9 @@ int main(int argc, char **argv) {
         char piece[512];
         double td0 = now_ms();
         for (int step = 0; step < gp.max_new_tokens && pos < gp.max_ctx; ++step) {
-            int32_t nxt = q4_sample_token(lg, &gp, &rng);
+            int32_t nxt = (gp.temperature <= 1e-5f || gp.top_k == 1)
+                ? q4_engine_greedy_token(eng)
+                : q4_sample_token(lg, &gp, &rng);
             btoks[pos] = nxt;
             ng++;
             if (nxt == (int32_t)tok.eos_id || nxt == tok.id_im_end || nxt == tok.id_endoftext) break;
@@ -187,7 +189,9 @@ int main(int argc, char **argv) {
     char piece[512];
 
     for (int step = 0; step < gp.max_new_tokens && pos < gp.max_ctx; ++step) {
-        int32_t next_id = q4_sample_token(logits, &gp, &rng);
+        int32_t next_id = (gp.temperature <= 1e-5f || gp.top_k == 1)
+            ? q4_engine_greedy_token(eng)
+            : q4_sample_token(logits, &gp, &rng);
         tokens[pos] = next_id;
         n_gen++;
 

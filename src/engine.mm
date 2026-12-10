@@ -86,13 +86,15 @@ struct q4_engine {
 
     // Compiled Metal 4 compute pipelines (decode + M5 NAX batched prefill)
     id<MTLComputePipelineState> pso_gemv_q8;
+    id<MTLComputePipelineState> pso_gemv_q8_widek;
     id<MTLComputePipelineState> pso_gemv_q4;
+    id<MTLComputePipelineState> pso_gemv_q4_wide;
     id<MTLComputePipelineState> pso_f32_to_f16;
     id<MTLComputePipelineState> pso_gemm_q8_nax;
     id<MTLComputePipelineState> pso_gemm_q4_nax;
     id<MTLComputePipelineState> pso_gemm_q8_nax_32;
     id<MTLComputePipelineState> pso_gemm_q4_nax_32;
-    id<MTLComputePipelineState> pso_gemm_f32_nax;
+    id<MTLComputePipelineState> pso_gemm_f16_nax;
     id<MTLComputePipelineState> pso_hc_init;
     id<MTLComputePipelineState> pso_hc_norm;
     id<MTLComputePipelineState> pso_hc_silu;
@@ -100,6 +102,9 @@ struct q4_engine {
     id<MTLComputePipelineState> pso_hc_up_col_q4;
     id<MTLComputePipelineState> pso_hc_up_col_q8;
     id<MTLComputePipelineState> pso_hc_combine;
+    id<MTLComputePipelineState> pso_hc_comb_norm;
+    id<MTLComputePipelineState> pso_argmax1;
+    id<MTLComputePipelineState> pso_argmax2;
     id<MTLComputePipelineState> pso_ple_gate_norm;
     id<MTLComputePipelineState> pso_ple_conv_add;
     id<MTLComputePipelineState> pso_gdn_conv;
@@ -200,8 +205,12 @@ struct q4_engine {
     id<MTLBuffer> buf_top_w;         // [9] f32
     id<MTLBuffer> buf_moe_inter;     // [9 * 512] f32
 
-    // Output logits
+    // Output logits + GPU argmax + FP16 MoE router table (40 MiB -> halves router BW!)
     id<MTLBuffer> buf_logits;        // [Q4_VOCAB_SIZE] f32
+    id<MTLBuffer> buf_argmax_vals;   // [256] f32
+    id<MTLBuffer> buf_argmax_ids;    // [256] i32
+    id<MTLBuffer> buf_argmax_out;    // [1]   i32
+    id<MTLBuffer> buf_router_f16;    // [40, 256, 2048] fp16 (40 MiB)
 
     // Batched prefill arena (max B = 64 tokens; ~22 MB total)
     id<MTLBuffer> b_emb;             // [64, 2048] f32
@@ -268,11 +277,22 @@ static id<MTLBuffer> alloc_shared(id<MTLDevice> dev, size_t bytes) {
 }
 
 // Encode quantized GEMV: y[N] = scale * W[N, K] * x[K]
+// Automatically uses gemv_q4_0_wide (2 rows/simd) for huge N >= 8192 and gemv_q8_0_widek (2 simds/row) for wide-K Q8_0!
 static inline void encode_gemv(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
                                const TensorRef &W, id<MTLBuffer> x, NSUInteger x_off,
                                id<MTLBuffer> y, NSUInteger y_off,
                                uint32_t K, uint32_t N, float scale) {
-    id<MTLComputePipelineState> pso = (W.dtype == M5_DTYPE_Q8_0) ? e->pso_gemv_q8 : e->pso_gemv_q4;
+    bool use_q4_wide  = (W.dtype == M5_DTYPE_Q4_0 && N >= 8192);
+    bool use_q8_widek = (W.dtype == M5_DTYPE_Q8_0 && K >= 4096 && N <= 512);
+    id<MTLComputePipelineState> pso;
+    uint32_t n_tg;
+    if (W.dtype == M5_DTYPE_Q8_0) {
+        pso  = use_q8_widek ? e->pso_gemv_q8_widek : e->pso_gemv_q8;
+        n_tg = use_q8_widek ? ((N + 1) / 2) : ((N + 3) / 4);
+    } else {
+        pso  = use_q4_wide ? e->pso_gemv_q4_wide : e->pso_gemv_q4;
+        n_tg = use_q4_wide ? ((N + 7) / 8) : ((N + 3) / 4);
+    }
     [enc setComputePipelineState:pso];
     [enc setBuffer:W.buf offset:W.offset atIndex:0];
     [enc setBuffer:x     offset:x_off    atIndex:1];
@@ -280,8 +300,23 @@ static inline void encode_gemv(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
     [enc setBytes:&K     length:4        atIndex:3];
     [enc setBytes:&N     length:4        atIndex:4];
     [enc setBytes:&scale length:4        atIndex:5];
-    uint32_t n_tg = (N + 3) / 4; // 4 simdgroups x 1 row per simdgroup = max M5 occupancy
     [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static inline void encode_gpu_argmax(q4_engine_t *e, id<MTLComputeCommandEncoder> enc) {
+    uint32_t vocab = Q4_VOCAB_SIZE;
+    [enc setComputePipelineState:e->pso_argmax1];
+    [enc setBuffer:e->buf_logits      offset:0 atIndex:0];
+    [enc setBuffer:e->buf_argmax_vals offset:0 atIndex:1];
+    [enc setBuffer:e->buf_argmax_ids  offset:0 atIndex:2];
+    [enc setBytes:&vocab length:4 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    [enc setComputePipelineState:e->pso_argmax2];
+    [enc setBuffer:e->buf_argmax_vals offset:0 atIndex:0];
+    [enc setBuffer:e->buf_argmax_ids  offset:0 atIndex:1];
+    [enc setBuffer:e->buf_argmax_out  offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 // Encode batched quantized GEMM on M5 GPU Neural Accelerators (NAX-register cT, 4-8 KB SRAM)
@@ -420,13 +455,15 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
         }
 
         e->pso_gemv_q8       = make_pso(e->dev, e->lib, @"gemv_q8_0");
+        e->pso_gemv_q8_widek = make_pso(e->dev, e->lib, @"gemv_q8_0_widek");
         e->pso_gemv_q4       = make_pso(e->dev, e->lib, @"gemv_q4_0");
+        e->pso_gemv_q4_wide  = make_pso(e->dev, e->lib, @"gemv_q4_0_wide");
         e->pso_f32_to_f16    = make_pso(e->dev, e->lib, @"f32_to_f16_buf");
         e->pso_gemm_q8_nax   = make_pso(e->dev, e->lib, @"gemm_q8_0_nax");
         e->pso_gemm_q4_nax   = make_pso(e->dev, e->lib, @"gemm_q4_0_nax_scaled");
         e->pso_gemm_q8_nax_32 = make_pso(e->dev, e->lib, @"gemm_q8_0_nax_32");
         e->pso_gemm_q4_nax_32 = make_pso(e->dev, e->lib, @"gemm_q4_0_nax_32");
-        e->pso_gemm_f32_nax  = make_pso(e->dev, e->lib, @"gemm_f32_nax");
+        e->pso_gemm_f16_nax  = make_pso(e->dev, e->lib, @"gemm_f16_nax");
         e->pso_hc_init       = make_pso(e->dev, e->lib, @"hc_init_broadcast");
         e->pso_hc_norm       = make_pso(e->dev, e->lib, @"hc_grouped_rmsnorm");
         e->pso_hc_silu       = make_pso(e->dev, e->lib, @"hc_silu_256");
@@ -434,6 +471,9 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
         e->pso_hc_up_col_q4  = make_pso(e->dev, e->lib, @"hc_up_gate_collapse_q4");
         e->pso_hc_up_col_q8  = make_pso(e->dev, e->lib, @"hc_up_gate_collapse_q8");
         e->pso_hc_combine    = make_pso(e->dev, e->lib, @"hc_combine");
+        e->pso_hc_comb_norm  = make_pso(e->dev, e->lib, @"hc_combine_and_norm");
+        e->pso_argmax1       = make_pso(e->dev, e->lib, @"argmax_stage1");
+        e->pso_argmax2       = make_pso(e->dev, e->lib, @"argmax_stage2");
         e->pso_ple_gate_norm = make_pso(e->dev, e->lib, @"ple_gate_and_norm");
         e->pso_ple_conv_add  = make_pso(e->dev, e->lib, @"ple_dilated_conv_add");
         e->pso_gdn_conv      = make_pso(e->dev, e->lib, @"gdn_conv1d_silu");
@@ -573,6 +613,23 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
         e->buf_top_w       = alloc_shared(e->dev, (Q4_NUM_EXPERTS_PER_TOK + 1) * 4);
         e->buf_moe_inter   = alloc_shared(e->dev, (Q4_NUM_EXPERTS_PER_TOK + 1) * Q4_MOE_INTER * 4);
         e->buf_logits      = alloc_shared(e->dev, Q4_VOCAB_SIZE * 4);
+        e->buf_argmax_vals = alloc_shared(e->dev, 256 * 4);
+        e->buf_argmax_ids  = alloc_shared(e->dev, 256 * 4);
+        e->buf_argmax_out  = alloc_shared(e->dev, 4);
+
+        // Convert all 40 layers' F32 MoE router matrices (84 MB) to FP16 (42 MB) once at load time!
+        // Cuts MoE router DRAM bandwidth in HALF on every decode token and prefill chunk (zero repacking!).
+        const size_t router_elems = (size_t)Q4_NUM_EXPERTS * (size_t)Q4_HIDDEN;
+        e->buf_router_f16 = alloc_shared(e->dev, (size_t)Q4_NUM_LAYERS * router_elems * sizeof(__fp16));
+        __fp16 *r_dst = (__fp16 *)e->buf_router_f16.contents;
+        for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
+            TensorRef &R = e->layers[il].ffn_gate_inp;
+            const float *src_f32 = (const float *)((const uint8_t *)R.buf.contents + R.offset);
+            __fp16 *dst_l = r_dst + (size_t)il * router_elems;
+            for (size_t k = 0; k < router_elems; ++k) dst_l[k] = (__fp16)src_f32[k];
+            R.buf    = e->buf_router_f16;
+            R.offset = (NSUInteger)((size_t)il * router_elems * sizeof(__fp16));
+        }
 
         // Batched prefill arena (max B = 128)
         const size_t MAX_B = 128;
@@ -656,15 +713,17 @@ void q4_engine_reset(q4_engine_t *e) {
 }
 
 // Helper: encode Hyper-Connection mix (res_hc -> cur[2048] + inject[4] in buf_hc_lo_inj[256..259])
+// When skip_norm == true, buf_xn was already computed by the preceding fused hc_combine_and_norm!
 static void encode_hc_mix(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
                           const TensorRef &w_norm, const TensorRef &w_down_inj, const TensorRef &w_up,
-                          bool has_inject) {
-    // 1. Grouped RMSNorm over 4 streams -> buf_xn[8192]
-    [enc setComputePipelineState:e->pso_hc_norm];
-    [enc setBuffer:e->buf_res_hc offset:0 atIndex:0];
-    [enc setBuffer:w_norm.buf    offset:w_norm.offset atIndex:1];
-    [enc setBuffer:e->buf_xn     offset:0 atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_COUNT, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                          bool has_inject, bool skip_norm = false) {
+    if (!skip_norm) {
+        [enc setComputePipelineState:e->pso_hc_norm];
+        [enc setBuffer:e->buf_res_hc offset:0 atIndex:0];
+        [enc setBuffer:w_norm.buf    offset:w_norm.offset atIndex:1];
+        [enc setBuffer:e->buf_xn     offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_COUNT, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
 
     // 2. [lo(256) | inject(4)] = (1/4) * W_down_inject @ xn
     uint32_t out_dim = has_inject ? (Q4_HC_LOWRANK + Q4_HC_COUNT) : Q4_HC_LOWRANK;
@@ -687,7 +746,18 @@ static void encode_hc_combine(q4_engine_t *e, id<MTLComputeCommandEncoder> enc) 
     [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-static void encode_layer_body(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, int il, int pos) {
+static void encode_hc_combine_and_norm(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, const TensorRef &next_w) {
+    [enc setComputePipelineState:e->pso_hc_comb_norm];
+    [enc setBuffer:e->buf_res_hc    offset:0 atIndex:0];
+    [enc setBuffer:e->buf_block_out offset:0 atIndex:1];
+    [enc setBuffer:e->buf_hc_lo_inj offset:(Q4_HC_LOWRANK * 4) atIndex:2];
+    [enc setBuffer:next_w.buf       offset:next_w.offset atIndex:3];
+    [enc setBuffer:e->buf_xn        offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_COUNT, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void encode_layer_body(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, int il, int pos,
+                              bool attn_xn_ready = false, const TensorRef *next_norm_after_ffn = NULL) {
     const LayerWeights &L = e->layers[il];
 
     // 0. Layer 1 PLE (Engram injection from NVMe-streamed buf_ple_emb!)
@@ -715,8 +785,8 @@ static void encode_layer_body(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, 
         [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_DIM / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    // 1. Attention Hyper-Connection mix
-    encode_hc_mix(e, enc, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, true);
+    // 1. Attention Hyper-Connection mix (skips hc_norm if fused with previous layer's FFN combine!)
+    encode_hc_mix(e, enc, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, true, attn_xn_ready);
 
     // 2. Token Mixer: Gated DeltaNet (30 layers) or QSA (10 layers)
     if (q4_is_gdn_layer(il)) {
@@ -810,11 +880,9 @@ static void encode_layer_body(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, 
         encode_gemv(e, enc, L.attn_output, e->buf_attn_out, 0, e->buf_block_out, 0, Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM, Q4_HIDDEN, 1.0f);
     }
 
-    // 3. Attention Hyper-Connection combine
-    encode_hc_combine(e, enc);
-
-    // 4. FFN Hyper-Connection mix
-    encode_hc_mix(e, enc, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, true);
+    // 3+4 FUSED: Attention HC combine + FFN Grouped RMSNorm in ONE pass!
+    encode_hc_combine_and_norm(e, enc, L.hc_ffn_norm);
+    encode_hc_mix(e, enc, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, true, true);
 
     // 5. Fused MoE Layer (Multi-Core Router -> Fused L1 Gate/Up/SwiGLU -> Fused L1 Down/Reduce)
     [enc setComputePipelineState:e->pso_moe_router_mm];
@@ -850,8 +918,12 @@ static void encode_layer_body(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, 
     [enc setBuffer:e->buf_block_out       offset:0 atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-    // 6. FFN Hyper-Connection combine
-    encode_hc_combine(e, enc);
+    // 6. FFN Hyper-Connection combine (fused with next layer's Attn RMSNorm whenever possible!)
+    if (next_norm_after_ffn != NULL) {
+        encode_hc_combine_and_norm(e, enc, *next_norm_after_ffn);
+    } else {
+        encode_hc_combine(e, enc);
+    }
 }
 
 const float *q4_engine_forward_token(q4_engine_t *e,
@@ -878,24 +950,33 @@ const float *q4_engine_forward_token(q4_engine_t *e,
         [enc0 setBuffer:e->buf_res_hc offset:0 atIndex:1];
         [enc0 dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        encode_layer_body(e, enc0, 0, pos);
+        // Layer 0 cannot fuse FFN combine with Layer 1 Attn norm because Layer 1 PLE modifies res_hc first
+        encode_layer_body(e, enc0, 0, pos, false, NULL);
         [enc0 endEncoding];
         [cb0 commit];
 
         // 4. Wait for background Engram NVMe rows (usually already finished while GPU runs Layer 0!)
         engram_prefetch_wait(&e->engram);
 
-        // 5. Command Buffer #2: Layers 1..39 + Final HC Head + optional LM Head in ONE GPU pass
+        // 5. Command Buffer #2: Layers 1..39 + Final HC Head + optional LM Head + GPU Argmax in ONE GPU pass
         id<MTLCommandBuffer> cb1 = [e->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoder];
 
         for (int il = 1; il < Q4_NUM_LAYERS; ++il) {
-            encode_layer_body(e, enc1, il, pos);
+            bool attn_ready = (il > 1);
+            const TensorRef *next_norm = NULL;
+            if (il + 1 < Q4_NUM_LAYERS) {
+                next_norm = &e->layers[il + 1].hc_attn_norm;
+            } else if (compute_logits) {
+                next_norm = &e->output_hc_norm;
+            }
+            encode_layer_body(e, enc1, il, pos, attn_ready, next_norm);
         }
 
         if (compute_logits) {
-            encode_hc_mix(e, enc1, e->output_hc_norm, e->output_hc_down, e->output_hc_up, false);
+            encode_hc_mix(e, enc1, e->output_hc_norm, e->output_hc_down, e->output_hc_up, false, true);
             encode_gemv(e, enc1, e->output_w, e->buf_cur, 0, e->buf_logits, 0, Q4_HIDDEN, Q4_VOCAB_SIZE, 1.0f);
+            encode_gpu_argmax(e, enc1);
         }
 
         [enc1 endEncoding];
@@ -1082,7 +1163,7 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
     // M5 NAX Router GEMM: b_router_logits[B, 256] = b_f16_tmp[B, 2048] * ffn_gate_inp^T (64x64 tiles!)
     {
         uint32_t rN = Q4_NUM_EXPERTS, rK = Q4_HIDDEN;
-        [enc setComputePipelineState:e->pso_gemm_f32_nax];
+        [enc setComputePipelineState:e->pso_gemm_f16_nax];
         [enc setBuffer:L.ffn_gate_inp.buf offset:L.ffn_gate_inp.offset atIndex:0];
         [enc setBuffer:e->b_f16_tmp       offset:0 atIndex:1];
         [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
@@ -1216,6 +1297,7 @@ const float *q4_engine_prefill(q4_engine_t *e,
                 id<MTLComputeCommandEncoder> enc2 = [cb1 computeCommandEncoder];
                 encode_hc_mix(e, enc2, e->output_hc_norm, e->output_hc_down, e->output_hc_up, false);
                 encode_gemv(e, enc2, e->output_w, e->buf_cur, 0, e->buf_logits, 0, Q4_HIDDEN, Q4_VOCAB_SIZE, 1.0f);
+                encode_gpu_argmax(e, enc2);
                 [enc2 endEncoding];
             } else {
                 [enc1 endEncoding];
@@ -1241,6 +1323,10 @@ static inline uint64_t xorshift64(uint64_t *s) {
 }
 
 typedef struct { int32_t id; float prob; } cand_t;
+
+int32_t q4_engine_greedy_token(q4_engine_t *e) {
+    return *(const int32_t *)e->buf_argmax_out.contents;
+}
 
 int32_t q4_sample_token(const float *logits, const q4_gen_params_t *p, uint64_t *rng) {
     if (p->temperature <= 1e-5f || p->top_k == 1) {
@@ -1443,8 +1529,8 @@ void q4_engine_profile(q4_engine_t *e) {
             {
                 id<MTLCommandBuffer> cb = [e->queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                encode_hc_combine(e, enc);
-                encode_hc_mix(e, enc, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, true);
+                encode_hc_combine_and_norm(e, enc, L.hc_ffn_norm);
+                encode_hc_mix(e, enc, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, true, true);
                 [enc endEncoding];
                 t_hc += gpu_ms(cb);
             }
@@ -1505,6 +1591,7 @@ void q4_engine_profile(q4_engine_t *e) {
             id<MTLCommandBuffer> cb = [e->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             encode_gemv(e, enc, e->output_w, e->buf_cur, 0, e->buf_logits, 0, Q4_HIDDEN, Q4_VOCAB_SIZE, 1.0f);
+            encode_gpu_argmax(e, enc);
             [enc endEncoding];
             t_lm += gpu_ms(cb);
         }
@@ -1649,7 +1736,7 @@ void q4_engine_profile(q4_engine_t *e) {
                 encode_gemm_nax(e, enc, L.ffn_up_shexp, e->b_cur, Q4_HIDDEN, e->b_sh_up, Q4_SHARED_INTER_SIZE, B, Q4_HIDDEN, Q4_SHARED_INTER_SIZE, 1.0f, true);
                 {
                     uint32_t rN = Q4_NUM_EXPERTS, rK = Q4_HIDDEN;
-                    [enc setComputePipelineState:e->pso_gemm_f32_nax];
+                    [enc setComputePipelineState:e->pso_gemm_f16_nax];
                     [enc setBuffer:L.ffn_gate_inp.buf offset:L.ffn_gate_inp.offset atIndex:0];
                     [enc setBuffer:e->b_f16_tmp offset:0 atIndex:1]; [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
                     [enc setBytes:&B length:4 atIndex:3]; [enc setBytes:&rN length:4 atIndex:4]; [enc setBytes:&rK length:4 atIndex:5];

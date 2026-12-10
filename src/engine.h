@@ -60,8 +60,9 @@ void q4_engine_warmup_pages(q4_engine_t *eng);
 // Detailed per-stage GPU profiler for 1-token decode and 128-token batched prefill
 void q4_engine_profile(q4_engine_t *eng);
 
-// Sample next token ID from logits[Q4_VOCAB_SIZE]
+// Sample next token ID from logits[Q4_VOCAB_SIZE], or read GPU-computed greedy argmax directly
 int32_t q4_sample_token(const float *logits, const q4_gen_params_t *params, uint64_t *rng_state);
+int32_t q4_engine_greedy_token(q4_engine_t *eng);
 
 // Query current process RSS (GB) and Metal GPU allocated memory (GB)
 void q4_engine_memory_stats(q4_engine_t *eng, double *out_rss_gb, double *out_gpu_gb);
