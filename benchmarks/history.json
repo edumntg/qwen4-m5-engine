@@ -61,5 +61,14 @@
     "prefill_tps": 305.6,
     "gpu_gb": 10.14,
     "engram_ms_per_tok": 0.27
+  },
+  {
+    "iter": 7,
+    "label": "v7 RegGDN",
+    "short_desc": "Register-pinned 16-chunk GDN, NAX K=64 MoE, fused batch HC",
+    "decode_tps": 52.67,
+    "prefill_tps": 337.8,
+    "gpu_gb": 10.14,
+    "engram_ms_per_tok": 0.27
   }
 ]

@@ -33,6 +33,11 @@ typedef struct {
     int32_t         req_tok2;
     float          *req_dst;       // [Q4_PLE_NUM_HEADS * Q4_PLE_HEAD_DIM] = [2048]
 
+    // Tiny 1.15 MB direct-mapped raw IQ4_NL cache for token_embd decode lookups only
+    // (The 11.52 GB 20B Engram table stays 100% zero-RAM F_NOCACHE!)
+    int32_t        *emb_cache_ids;  // [1024]
+    uint8_t        *emb_cache_raw;  // [1024 * 1152]
+
     // Stats
     uint64_t        total_reads;
     double          total_io_ms;
@@ -68,6 +73,8 @@ int  engram_lookup_batch(engram_streamer_t *s,
 
 // Read and dequantize one token embedding row (2048 float32s) from qwen4_embed.bin via F_NOCACHE pread.
 int  embed_lookup_row(engram_streamer_t *s, int32_t token_id, float *dst_2048);
+// Parallel GCD batched token embedding lookup for prefill.
+int  embed_lookup_batch(engram_streamer_t *s, const int32_t *tokens, int n_tokens, float *dst_batch_2048);
 
 // Helper: dequantize IQ4_NL blocks into float32
 void m5_dequant_iq4_nl(const uint8_t *src, float *dst, int n_elems);

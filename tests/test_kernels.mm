@@ -348,7 +348,7 @@ int main() {
             [enc setBuffer:bDt offset:0 atIndex:2];  [enc setBuffer:bA offset:0 atIndex:3];
             [enc setBuffer:bS offset:0 atIndex:4];   [enc setBuffer:bRaw offset:0 atIndex:5];
             [enc setBytes:&B length:4 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(32, 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             [enc setComputePipelineState:pso2];
             [enc setBuffer:bRaw offset:0 atIndex:0];  [enc setBuffer:bQKVZ offset:0 atIndex:1];
             [enc setBuffer:bN offset:0 atIndex:2];    [enc setBuffer:bOutH offset:0 atIndex:3];
@@ -360,7 +360,7 @@ int main() {
             for (uint32_t i = 0; i < B*4096; ++i) Og[i] = (float)Oh[i];
             float do_ = max_abs_diff(Og, Oref, B*4096);
             float ds_ = max_abs_diff((float *)bS.contents, Sref, 32*128*128);
-            printf("[%s] gdn_delta_rule_batch (On-Chip SRAM 8-chunk): out_diff=%.6f state_diff=%.6f\n",
+            printf("[%s] gdn_delta_rule_batch (Register-Pinned 16-chunk): out_diff=%.6f state_diff=%.6f\n",
                    (do_ < 5e-3f && ds_ < 1e-4f) ? "PASS" : "FAIL", do_, ds_);
             free(Og); free(Sref); free(Oref);
             if (do_ >= 5e-3f || ds_ >= 1e-4f) return 1;
@@ -552,7 +552,7 @@ int main() {
                 for (uint32_t i = 0; i < B * 8 * 2048; ++i) sout_gpu[i] = (float)sh[i];
                 float dgu = max_abs_diff(int_gpu, int_ref, B * 8 * 512);
                 float ddn = max_abs_diff(sout_gpu, sout_ref, B * 8 * 2048);
-                printf("[%s] moe_grouped_nax (32x64x32 M5 NAX Q2_G128): inter_diff=%.6f down_diff=%.6f\n",
+                printf("[%s] moe_grouped_nax (32x64x64 M5 NAX Q2_G128): inter_diff=%.6f down_diff=%.6f\n",
                        (dgu < 1e-2f && ddn < 1e-2f) ? "PASS" : "FAIL", dgu, ddn);
                 free(int_gpu); free(sout_gpu); free(int_ref); free(sout_ref);
                 if (dgu >= 1e-2f || ddn >= 1e-2f) return 1;

@@ -171,6 +171,15 @@ int engram_open(engram_streamer_t *s, const char *engram_path, const char *embed
         }
     }
 
+    // Allocate tiny 1.15 MB raw IQ4_NL cache for token embeddings (Engram 11.52 GB stays 0 MB RAM!)
+    if (s->fd_embed >= 0 && s->embed_hdr.row_bytes <= 2048) {
+        s->emb_cache_ids = (int32_t *)malloc(1024 * sizeof(int32_t));
+        s->emb_cache_raw = (uint8_t *)malloc(1024 * (size_t)s->embed_hdr.row_bytes);
+        if (s->emb_cache_ids && s->emb_cache_raw) {
+            for (int i = 0; i < 1024; ++i) s->emb_cache_ids[i] = -1;
+        }
+    }
+
     pthread_mutex_init(&s->mu, NULL);
     pthread_cond_init(&s->cv_req, NULL);
     pthread_cond_init(&s->cv_done, NULL);
@@ -191,6 +200,8 @@ void engram_close(engram_streamer_t *s) {
         pthread_cond_destroy(&s->cv_done);
         s->worker_running = 0;
     }
+    if (s->emb_cache_ids) { free(s->emb_cache_ids); s->emb_cache_ids = NULL; }
+    if (s->emb_cache_raw) { free(s->emb_cache_raw); s->emb_cache_raw = NULL; }
     if (s->fd_engram >= 0) { close(s->fd_engram); s->fd_engram = -1; }
     if (s->fd_embed >= 0)  { close(s->fd_embed);  s->fd_embed  = -1; }
 }
@@ -219,69 +230,43 @@ void engram_prefetch_wait(engram_streamer_t *s) {
     pthread_mutex_unlock(&s->mu);
 }
 
-typedef struct {
-    engram_streamer_t *s;
-    const int32_t *tokens;
-    int n_tokens;
-    int32_t prev1;
-    int32_t prev2;
-    float *dst;
-    int start;
-    int end;
-} batch_job_t;
-
-static void *batch_worker(void *arg) {
-    batch_job_t *j = (batch_job_t *)arg;
-    const uint64_t row_bytes = j->s->engram_hdr.row_bytes;
-    const uint64_t base_off  = j->s->engram_hdr.data_offset;
-    uint8_t raw[256];
-    uint32_t rows[Q4_PLE_NUM_HEADS];
-
-    for (int i = j->start; i < j->end; ++i) {
-        int32_t t0 = j->tokens[i];
-        int32_t t1 = (i >= 1) ? j->tokens[i - 1] : j->prev1;
-        int32_t t2 = (i >= 2) ? j->tokens[i - 2] : ((i == 1) ? j->prev1 : j->prev2);
-        engram_compute_rows(&j->s->engram_hdr, t0, t1, t2, rows);
-        float *out = j->dst + (size_t)i * Q4_HIDDEN_SIZE;
-        for (int h = 0; h < Q4_PLE_NUM_HEADS; ++h) {
-            off_t off = (off_t)(base_off + (uint64_t)rows[h] * row_bytes);
-            if (pread(j->s->fd_engram, raw, (size_t)row_bytes, off) == (ssize_t)row_bytes) {
-                m5_dequant_iq4_nl(raw, out + h * Q4_PLE_HEAD_DIM, Q4_PLE_HEAD_DIM);
-            }
-        }
-    }
-    return NULL;
-}
-
 int engram_lookup_batch(engram_streamer_t *s,
                         const int32_t *tokens, int n_tokens,
                         int32_t prev1, int32_t prev2,
                         float *dst_batch_2048) {
     if (n_tokens <= 0) return 0;
-    double t0 = now_ms();
-    int n_threads = n_tokens < 8 ? n_tokens : 8;
-    if (n_threads <= 1) {
-        int32_t t1 = prev1, t2 = prev2;
-        int rc = engram_lookup_sync(s, tokens[0], t1, t2, dst_batch_2048);
-        return rc;
+    if (n_tokens == 1) {
+        return engram_lookup_sync(s, tokens[0], prev1, prev2, dst_batch_2048);
     }
+    double t0 = now_ms();
+    const uint64_t row_bytes = s->engram_hdr.row_bytes;
+    const uint64_t base_off  = s->engram_hdr.data_offset;
+    const int fd = s->fd_engram;
+    const m5_engram_header_t *hdr = &s->engram_hdr;
 
-    pthread_t th[8];
-    batch_job_t jobs[8];
-    int chunk = (n_tokens + n_threads - 1) / n_threads;
-    int launched = 0;
-    for (int t = 0; t < n_threads; ++t) {
-        int st = t * chunk;
+    // 8 balanced GCD chunks (matches M5 cores without GCD thread overcommitment!)
+    int n_workers = (n_tokens < 8) ? n_tokens : 8;
+    int chunk = (n_tokens + n_workers - 1) / n_workers;
+    dispatch_apply((size_t)n_workers, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t w) {
+        int st = (int)w * chunk;
         int en = st + chunk;
         if (en > n_tokens) en = n_tokens;
-        if (st >= en) break;
-        jobs[launched] = (batch_job_t){ s, tokens, n_tokens, prev1, prev2, dst_batch_2048, st, en };
-        pthread_create(&th[launched], NULL, batch_worker, &jobs[launched]);
-        launched++;
-    }
-    for (int t = 0; t < launched; ++t) {
-        pthread_join(th[t], NULL);
-    }
+        uint8_t raw[128];
+        uint32_t rows[Q4_PLE_NUM_HEADS];
+        for (int i = st; i < en; ++i) {
+            int32_t t0_tok = tokens[i];
+            int32_t t1_tok = (i >= 1) ? tokens[i - 1] : prev1;
+            int32_t t2_tok = (i >= 2) ? tokens[i - 2] : ((i == 1) ? prev1 : prev2);
+            engram_compute_rows(hdr, t0_tok, t1_tok, t2_tok, rows);
+            float *out = dst_batch_2048 + (size_t)i * Q4_HIDDEN_SIZE;
+            for (int h = 0; h < Q4_PLE_NUM_HEADS; ++h) {
+                off_t off = (off_t)(base_off + (uint64_t)rows[h] * row_bytes);
+                if (pread(fd, raw, (size_t)row_bytes, off) == (ssize_t)row_bytes) {
+                    m5_dequant_iq4_nl(raw, out + h * Q4_PLE_HEAD_DIM, Q4_PLE_HEAD_DIM);
+                }
+            }
+        }
+    });
     s->total_reads += (uint64_t)n_tokens * Q4_PLE_NUM_HEADS;
     s->total_io_ms += (now_ms() - t0);
     return 0;
@@ -292,10 +277,45 @@ int embed_lookup_row(engram_streamer_t *s, int32_t token_id, float *dst_2048) {
         return -1;
     }
     const uint64_t row_bytes = s->embed_hdr.row_bytes; // 1152 bytes for IQ4_NL
+    uint32_t slot = ((uint32_t)token_id * 2654435761u) & 1023u;
+    if (s->emb_cache_ids && s->emb_cache_ids[slot] == token_id) {
+        m5_dequant_iq4_nl(s->emb_cache_raw + (size_t)slot * (size_t)row_bytes, dst_2048, Q4_HIDDEN_SIZE);
+        return 0;
+    }
     uint8_t raw[2048];
     off_t off = (off_t)(s->embed_hdr.data_offset + (uint64_t)token_id * row_bytes);
     ssize_t n = pread(s->fd_embed, raw, (size_t)row_bytes, off);
     if (n != (ssize_t)row_bytes) return -1;
+    if (s->emb_cache_ids) {
+        memcpy(s->emb_cache_raw + (size_t)slot * (size_t)row_bytes, raw, (size_t)row_bytes);
+        s->emb_cache_ids[slot] = token_id;
+    }
     m5_dequant_iq4_nl(raw, dst_2048, Q4_HIDDEN_SIZE);
+    return 0;
+}
+
+int embed_lookup_batch(engram_streamer_t *s, const int32_t *tokens, int n_tokens, float *dst_batch_2048) {
+    if (s->fd_embed < 0 || n_tokens <= 0) return -1;
+    const uint64_t row_bytes = s->embed_hdr.row_bytes;
+    const uint64_t data_off  = s->embed_hdr.data_offset;
+    const uint64_t vocab_sz  = s->embed_hdr.vocab_size;
+    const int fd = s->fd_embed;
+
+    int n_workers = (n_tokens < 8) ? n_tokens : 8;
+    int chunk = (n_tokens + n_workers - 1) / n_workers;
+    dispatch_apply((size_t)n_workers, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t w) {
+        int st = (int)w * chunk;
+        int en = st + chunk;
+        if (en > n_tokens) en = n_tokens;
+        uint8_t raw[2048];
+        for (int i = st; i < en; ++i) {
+            int32_t tid = tokens[i];
+            if (tid < 0 || (uint64_t)tid >= vocab_sz) continue;
+            off_t off = (off_t)(data_off + (uint64_t)tid * row_bytes);
+            if (pread(fd, raw, (size_t)row_bytes, off) == (ssize_t)row_bytes) {
+                m5_dequant_iq4_nl(raw, dst_batch_2048 + (size_t)i * Q4_HIDDEN_SIZE, Q4_HIDDEN_SIZE);
+            }
+        }
+    });
     return 0;
 }
