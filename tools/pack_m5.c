@@ -572,7 +572,8 @@ static m5_dtype_t choose_target_dtype(const char *name, uint32_t ggml_type) {
     }
     // 3. Sensitive small projections -> Q8_0 (high accuracy, tiny footprint)
     if (strstr(name, "hc_attn_down_inject") || strstr(name, "hc_ffn_down_inject") ||
-        strstr(name, "output_hc_") || strstr(name, "ssm_beta_alpha") ||
+        strstr(name, "output_hc_") || strstr(name, "nextn.hc_head_") ||
+        strstr(name, "nextn.eh_proj") || strstr(name, "ssm_beta_alpha") ||
         strstr(name, "attn_k.") || strstr(name, "attn_v.") ||
         strstr(name, "indexer.") || strstr(name, "ple_key") || strstr(name, "ple_value")) {
         return M5_DTYPE_Q8_0;
@@ -790,9 +791,131 @@ static void pack_engram(const gguf_file_t *core_g, const char *engram_gguf_path,
            now_sec() - t0);
 }
 
+static void pack_mtp_only(const gguf_file_t *g, const char *out_path, double t_start) {
+    m5_tensor_entry_t *entries = (m5_tensor_entry_t *)calloc(g->n_tensors + 4, sizeof(m5_tensor_entry_t));
+    int *src_indices = (int *)malloc(sizeof(int) * (g->n_tensors + 4));
+    uint32_t n_keep = 0;
+
+    // Count how many tensors we will include (all 30 blk.40.* tensors; experts in Q4_0 for high MTP accuracy!)
+    uint32_t max_keep = 0;
+    for (uint32_t i = 0; i < g->n_tensors; ++i) {
+        if (strncmp(g->tensors[i].name, "blk.40.", 7) == 0) max_keep++;
+    }
+    uint64_t header_bytes = sizeof(m5_core_header_t) + (uint64_t)max_keep * sizeof(m5_tensor_entry_t);
+    uint64_t data_offset  = (header_bytes + 16383ULL) & ~16383ULL;
+    uint64_t cur_off      = data_offset;
+
+    for (uint32_t i = 0; i < g->n_tensors; ++i) {
+        const gguf_tensor_t *t = &g->tensors[i];
+        if (strncmp(t->name, "blk.40.", 7) != 0) continue;
+
+        // Pack single-layer blk.40 routed experts in Q4_0 (not Q2_G128!) for maximal MTP top-1 agreement!
+        m5_dtype_t dt = strstr(t->name, "_exps.") ? M5_DTYPE_Q4_0 : choose_target_dtype(t->name, t->ggml_type);
+        uint64_t nb = m5_tensor_nbytes(dt, t->n_elems);
+
+        m5_tensor_entry_t *e = &entries[n_keep];
+        strncpy(e->name, t->name, sizeof(e->name) - 1);
+        e->dtype  = (uint32_t)dt;
+        e->ndim   = t->ndim;
+        for (uint32_t d = 0; d < 4; ++d) e->dims[d] = t->dims[d];
+        e->offset = cur_off;
+        e->nbytes = nb;
+
+        cur_off = (cur_off + nb + M5_ALIGN_BYTES - 1) & ~(uint64_t)(M5_ALIGN_BYTES - 1);
+        src_indices[n_keep] = (int)i;
+        n_keep++;
+    }
+
+    printf("[pack_m5] Packing MTP file %s: %u tensors (%.2f MB)\n",
+           out_path, n_keep, (double)cur_off / 1e6);
+
+    int out_fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (out_fd < 0) { perror("open mtp out"); exit(1); }
+    fcntl(out_fd, F_NOCACHE, 1);
+
+    m5_core_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic       = M5_CORE_MAGIC;
+    hdr.version     = M5_CORE_VERSION;
+    hdr.n_tensors   = n_keep;
+    hdr.data_offset = data_offset;
+    hdr.total_bytes = cur_off;
+
+    uint64_t written = 0;
+    write_all(out_fd, &hdr, sizeof(hdr)); written += sizeof(hdr);
+    write_all(out_fd, entries, sizeof(m5_tensor_entry_t) * n_keep); written += sizeof(m5_tensor_entry_t) * n_keep;
+    write_padding(out_fd, &written, 16384);
+
+    const int n_threads = 8;
+    for (uint32_t k = 0; k < n_keep; ++k) {
+        const gguf_tensor_t *t = &g->tensors[src_indices[k]];
+        const m5_tensor_entry_t *e = &entries[k];
+
+        int64_t row_elems = (int64_t)t->dims[0];
+        int64_t n_rows    = (int64_t)(t->n_elems / (uint64_t)row_elems);
+        size_t  src_rb    = ggml_row_bytes(t->ggml_type, (uint64_t)row_elems);
+        size_t  dst_rb    = m5_tensor_nbytes((m5_dtype_t)e->dtype, (uint64_t)row_elems);
+
+        uint8_t *dst_buf = (uint8_t *)malloc(e->nbytes);
+        if (!dst_buf) { fprintf(stderr, "OOM allocating %llu bytes for %s\n", (unsigned long long)e->nbytes, e->name); exit(1); }
+
+        int nt = (n_rows >= 32) ? n_threads : 1;
+        pthread_t th[16];
+        conv_job_t jobs[16];
+        int64_t chunk = (n_rows + nt - 1) / nt;
+        int launched = 0;
+        for (int ti = 0; ti < nt; ++ti) {
+            int64_t rs = ti * chunk;
+            int64_t re = rs + chunk;
+            if (re > n_rows) re = n_rows;
+            if (rs >= re) break;
+            jobs[launched] = (conv_job_t){
+                .src_fd        = g->fd,
+                .src_base      = g->data_start + t->offset,
+                .src_type      = t->ggml_type,
+                .dst_type      = (m5_dtype_t)e->dtype,
+                .row_elems     = row_elems,
+                .row_start     = rs,
+                .row_end       = re,
+                .dst_buf       = dst_buf,
+                .src_row_bytes = src_rb,
+                .dst_row_bytes = dst_rb
+            };
+            if (nt == 1) conv_worker(&jobs[0]);
+            else pthread_create(&th[launched], NULL, conv_worker, &jobs[launched]);
+            launched++;
+        }
+        if (nt > 1) {
+            for (int ti = 0; ti < launched; ++ti) pthread_join(th[ti], NULL);
+        }
+
+        write_all(out_fd, dst_buf, e->nbytes);
+        written += e->nbytes;
+        write_padding(out_fd, &written, M5_ALIGN_BYTES);
+        free(dst_buf);
+    }
+    close(out_fd);
+    free(entries);
+    free(src_indices);
+    printf("[pack_m5] Wrote %s (%.2f MB) in %.1fs!\n", out_path, (double)written / 1e6, now_sec() - t_start);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "--mtp-only") == 0) {
+        double t_start = now_sec();
+        gguf_file_t g;
+        if (gguf_open(&g, argv[2], 0) != 0) return 1;
+        fcntl(g.fd, F_NOCACHE, 1);
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/qwen4_mtp.m5bin", argv[3]);
+        pack_mtp_only(&g, path, t_start);
+        close(g.fd);
+        free(g.tensors);
+        return 0;
+    }
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <core.gguf> <engram.gguf> <out_dir>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <core.gguf> <engram.gguf> <out_dir>\n"
+                        "   or: %s --mtp-only <core.gguf> <out_dir>\n", argv[0], argv[0]);
         return 1;
     }
     const char *core_gguf   = argv[1];

@@ -509,36 +509,19 @@ int q4_server_run(q4_engine_t *eng,
                 send_all(cfd, ev, (size_t)elen);
             }
 
-            // 2. Streaming Autoregressive Decode
+            // 2. Streaming Lossless Hybrid Speculative Decode (N-gram + Native Qwen4 blk.40 MTP!)
             double t_dec0 = srv_now_ms();
             int n_gen = 0;
             bool client_ok = true;
             last_turn_ended_with_im_end = false;
+            q4_spec_stats_t sstats;
+            memset(&sstats, 0, sizeof(sstats));
 
             std::string utf8_pending;
             char piece[512];
 
-            for (int step = 0; step < gp.max_new_tokens && cur_pos < max_ctx; ++step) {
-                int32_t next_id = (gp.temperature <= 1e-5f || gp.top_k == 1)
-                    ? q4_engine_greedy_token(eng)
-                    : q4_sample_token(logits, &gp, &rng);
-
-                history[(size_t)cur_pos] = next_id;
-                n_gen++;
-
-                if (next_id == (int32_t)tok->eos_id || next_id == tok->id_im_end || next_id == tok->id_endoftext) {
-                    // Advance state with <|im_end|> token for clean multi-turn continuity
-                    if (cur_pos + 1 < max_ctx) {
-                        int32_t p1 = (cur_pos >= 1) ? history[(size_t)(cur_pos - 1)] : -1;
-                        int32_t p2 = (cur_pos >= 2) ? history[(size_t)(cur_pos - 2)] : -1;
-                        q4_engine_forward_token(eng, next_id, p1, p2, cur_pos, 0);
-                        cur_pos++;
-                    }
-                    last_turn_ended_with_im_end = true;
-                    break;
-                }
-
-                int plen = q4_tokenizer_decode_token(tok, next_id, piece, sizeof(piece));
+            auto emit_sse_token = [&](int32_t tid) -> bool {
+                int plen = q4_tokenizer_decode_token(tok, tid, piece, sizeof(piece));
                 if (plen > 0) {
                     utf8_pending.append(piece, (size_t)plen);
                     size_t ready = utf8_complete_prefix_len(utf8_pending);
@@ -557,22 +540,53 @@ int q4_server_run(q4_engine_t *eng,
 
                         if (!send_all(cfd, ev.data(), ev.size())) {
                             client_ok = false;
-                            cur_pos++;
-                            break;
+                            return false;
                         }
                     }
                 }
+                return true;
+            };
 
-                if (step + 1 < gp.max_new_tokens && cur_pos + 1 < max_ctx) {
-                    int32_t p1 = (cur_pos >= 1) ? history[(size_t)(cur_pos - 1)] : -1;
-                    int32_t p2 = (cur_pos >= 2) ? history[(size_t)(cur_pos - 2)] : -1;
-                    logits = q4_engine_forward_token(eng, next_id, p1, p2, cur_pos, 1);
-                } else if (cur_pos + 1 < max_ctx) {
-                    // Feed final generated token into state so multi-turn stays consistent
-                    int32_t p1 = (cur_pos >= 1) ? history[(size_t)(cur_pos - 1)] : -1;
-                    int32_t p2 = (cur_pos >= 2) ? history[(size_t)(cur_pos - 2)] : -1;
-                    q4_engine_forward_token(eng, next_id, p1, p2, cur_pos, 0);
+            // First token comes directly from prefill logits
+            int32_t first_id = (gp.temperature <= 1e-5f || gp.top_k == 1)
+                ? q4_engine_greedy_token(eng)
+                : q4_sample_token(logits, &gp, &rng);
+            history[(size_t)cur_pos] = first_id;
+            n_gen++;
+
+            bool finished = false;
+            if (first_id == (int32_t)tok->eos_id || first_id == tok->id_im_end || first_id == tok->id_endoftext) {
+                last_turn_ended_with_im_end = true;
+                finished = true;
+            } else {
+                emit_sse_token(first_id);
+            }
+
+            while (!finished && client_ok && n_gen < gp.max_new_tokens && cur_pos + 1 < max_ctx) {
+                int rem = gp.max_new_tokens - n_gen;
+                int kd = (5 < rem) ? 5 : rem;
+                int32_t emitted[Q4_SPEC_MAX_B];
+                int n_emit = q4_engine_spec_step(eng, history.data(), cur_pos, &gp, &rng, kd, 2, emitted, &sstats);
+                int prev_pos = cur_pos;
+                cur_pos += n_emit;
+                for (int j = 0; j < n_emit && n_gen < gp.max_new_tokens; ++j) {
+                    int32_t nt = emitted[j];
+                    history[(size_t)(prev_pos + 1 + j)] = nt;
+                    n_gen++;
+                    if (nt == (int32_t)tok->eos_id || nt == tok->id_im_end || nt == tok->id_endoftext) {
+                        last_turn_ended_with_im_end = true;
+                        finished = true;
+                        break;
+                    }
+                    if (!emit_sse_token(nt)) break;
                 }
+            }
+
+            // Advance final un-forwarded token at history[cur_pos] so next turn starts cleanly
+            if (cur_pos + 1 < max_ctx) {
+                int32_t p1 = (cur_pos >= 1) ? history[(size_t)(cur_pos - 1)] : -1;
+                int32_t p2 = (cur_pos >= 2) ? history[(size_t)(cur_pos - 2)] : -1;
+                q4_engine_forward_token(eng, history[(size_t)cur_pos], p1, p2, cur_pos, 0);
                 cur_pos++;
             }
 
@@ -609,8 +623,10 @@ int q4_server_run(q4_engine_t *eng,
                 send_all(cfd, done_ev, (size_t)dlen);
             }
 
-            printf("[chat] prefill %d tok (%.1f tok/s) | decode %d tok (%.2f tok/s) | ctx %d/%d%s\n",
-                   n_turn, pf_tps, dec_steps, dec_tps, cur_pos, max_ctx,
+            printf("[chat] prefill %d tok (%.1f tok/s) | decode %d tok (%.2f tok/s, %.2f tok/step) | ctx %d/%d%s\n",
+                   n_turn, pf_tps, dec_steps, dec_tps,
+                   sstats.n_steps > 0 ? (double)sstats.n_emitted / (double)sstats.n_steps : 1.0,
+                   cur_pos, max_ctx,
                    client_ok ? "" : " [stopped]");
             fflush(stdout);
             close(cfd);

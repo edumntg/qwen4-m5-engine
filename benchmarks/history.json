@@ -79,5 +79,32 @@
     "prefill_tps": 388.4,
     "gpu_gb": 10.14,
     "engram_ms_per_tok": 0.26
+  },
+  {
+    "iter": 9,
+    "label": "v9 SpecMTP",
+    "short_desc": "Qwen4 blk.40 MTP, zero-SRAM verify, indirect compacted MoE",
+    "decode_tps": 60.14,
+    "prefill_tps": 303.9,
+    "gpu_gb": 10.72,
+    "engram_ms_per_tok": 0.29
+  },
+  {
+    "iter": 10,
+    "label": "v10 RegPin+Lazy",
+    "short_desc": "Register-pinned MoE weights, zero-spill GEMV, lazy MTP KV sync",
+    "decode_tps": 66.82,
+    "prefill_tps": 369.6,
+    "gpu_gb": 10.72,
+    "engram_ms_per_tok": 0.27
+  },
+  {
+    "iter": 11,
+    "label": "v11 FusedSh+Gate",
+    "short_desc": "Fused shared MoE, 16-gram lookup, adaptive MTP confidence gating",
+    "decode_tps": 73.57,
+    "prefill_tps": 384.6,
+    "gpu_gb": 10.72,
+    "engram_ms_per_tok": 0.25
   }
 ]

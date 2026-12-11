@@ -171,12 +171,12 @@ int engram_open(engram_streamer_t *s, const char *engram_path, const char *embed
         }
     }
 
-    // Allocate tiny 1.15 MB raw IQ4_NL cache for token embeddings (Engram 11.52 GB stays 0 MB RAM!)
+    // Allocate tiny 4.6 MB raw IQ4_NL cache for token embeddings (Engram 11.52 GB stays 0 MB RAM!)
     if (s->fd_embed >= 0 && s->embed_hdr.row_bytes <= 2048) {
-        s->emb_cache_ids = (int32_t *)malloc(1024 * sizeof(int32_t));
-        s->emb_cache_raw = (uint8_t *)malloc(1024 * (size_t)s->embed_hdr.row_bytes);
+        s->emb_cache_ids = (int32_t *)malloc(4096 * sizeof(int32_t));
+        s->emb_cache_raw = (uint8_t *)malloc(4096 * (size_t)s->embed_hdr.row_bytes);
         if (s->emb_cache_ids && s->emb_cache_raw) {
-            for (int i = 0; i < 1024; ++i) s->emb_cache_ids[i] = -1;
+            for (int i = 0; i < 4096; ++i) s->emb_cache_ids[i] = -1;
         }
     }
 
@@ -277,7 +277,7 @@ int embed_lookup_row(engram_streamer_t *s, int32_t token_id, float *dst_2048) {
         return -1;
     }
     const uint64_t row_bytes = s->embed_hdr.row_bytes; // 1152 bytes for IQ4_NL
-    uint32_t slot = ((uint32_t)token_id * 2654435761u) & 1023u;
+    uint32_t slot = ((uint32_t)token_id * 2654435761u) & 4095u;
     if (s->emb_cache_ids && s->emb_cache_ids[slot] == token_id) {
         m5_dequant_iq4_nl(s->emb_cache_raw + (size_t)slot * (size_t)row_bytes, dst_2048, Q4_HIDDEN_SIZE);
         return 0;
@@ -300,6 +300,8 @@ int embed_lookup_batch(engram_streamer_t *s, const int32_t *tokens, int n_tokens
     const uint64_t data_off  = s->embed_hdr.data_offset;
     const uint64_t vocab_sz  = s->embed_hdr.vocab_size;
     const int fd = s->fd_embed;
+    const int32_t *c_ids = s->emb_cache_ids;
+    const uint8_t *c_raw = s->emb_cache_raw;
 
     int n_workers = (n_tokens < 8) ? n_tokens : 8;
     int chunk = (n_tokens + n_workers - 1) / n_workers;
@@ -311,6 +313,12 @@ int embed_lookup_batch(engram_streamer_t *s, const int32_t *tokens, int n_tokens
         for (int i = st; i < en; ++i) {
             int32_t tid = tokens[i];
             if (tid < 0 || (uint64_t)tid >= vocab_sz) continue;
+            uint32_t slot = ((uint32_t)tid * 2654435761u) & 4095u;
+            if (c_ids && c_ids[slot] == tid) {
+                m5_dequant_iq4_nl(c_raw + (size_t)slot * (size_t)row_bytes,
+                                  dst_batch_2048 + (size_t)i * Q4_HIDDEN_SIZE, Q4_HIDDEN_SIZE);
+                continue;
+            }
             off_t off = (off_t)(data_off + (uint64_t)tid * row_bytes);
             if (pread(fd, raw, (size_t)row_bytes, off) == (ssize_t)row_bytes) {
                 m5_dequant_iq4_nl(raw, dst_batch_2048 + (size_t)i * Q4_HIDDEN_SIZE, Q4_HIDDEN_SIZE);

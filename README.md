@@ -12,29 +12,46 @@ No `llama.cpp`, no `MLX`, no `Core ML`, no `PyTorch` at runtime — just bare-me
 
 | Metric | Measured Result |
 | :--- | :--- |
-| **Model** | Qwen4-35B-A3B + 20B Engram (~55B active+table params, ~3B active/tok) |
-| **Reading (Warm Batched Prefill, 148 tok)** | **388.4 tok/s** (381.1 ms E2E, **447.6 tok/s GPU** via hybrid `64×64×32`+`32×32×64` NAX, `16×64×64` Q2 MoE, register-pinned GDN) |
-| **Writing (Autoregressive Decode)** | **52.7 – 53.4 tok/s** (~18.7 ms/tok via FP16 router, fused HC combine+norm, wide/split-K GEMV, GPU argmax) |
-| **Metal GPU Memory Allocated** | **10.14 GB** (fits inside M5's 11.84 GB working set, zero swap) |
-| **Host Process RSS** | **0.07 GB** |
-| **20B Engram Table (11.52 GB `IQ4_NL`)** | **0 MB RAM** — streamed directly from NVMe (`F_NOCACHE` + parallel GCD `pread`, ~0.27 ms/tok overlapped with Layer 0) |
+| **Model** | Qwen4-35B-A3B + 20B Engram + Native `blk.40` MTP (~55B active+table params, ~3B active/tok) |
+| **Reading (Warm Batched Prefill)** | **388.4 tok/s** on 148-tok `--bench` (**463.7 tok/s** on 252-tok prompt) via hybrid `64×64×32`+`32×32×64` NAX, `16×64×64` Q2 MoE, register-pinned GDN |
+| **Writing (`--bench`, Open-Ended Tech)** | **73.57 tok/s** lossless hybrid speculative (**+86.1%** vs `v0` `39.54`, **+37.7%** vs 1-tok `v5` `53.44`; 100% bit-exact greedy parity) |
+| **Writing (Multi-Workload Warm Suite)** | **84.7 tok/s** technical prose · **89.3–93.6 tok/s** C codegen · **101.5 tok/s** code refactoring · **85.6 tok/s** JSON extraction |
+| **Metal GPU Memory Allocated** | **10.72 GB** with `blk.40` MTP (**10.14 GB** core only) — fits inside M5's 11.84 GB working set, zero swap |
+| **Host Process RSS** | **0.18 – 0.28 GB** |
+| **20B Engram Table (11.52 GB `IQ4_NL`)** | **0 MB RAM** — streamed directly from NVMe (`F_NOCACHE` + parallel GCD `pread`, overlapped with Layer 0 & MTP drafting) |
+
+### Warm Multi-Workload Writing Breakdown (`--bench-suite`, Exact Lossless Greedy)
+
+| Workload | `--no-spec` (1-tok) | `--spec hybrid` (`blk.40` MTP + 16-gram) | Speedup | Avg tok/step |
+| :--- | :---: | :---: | :---: | :---: |
+| **1. Open-Ended Tech (`--bench`, 96 tok)** | 54.47 tok/s | **73.57 tok/s** | **1.35×** | 2.23 |
+| **2. Technical Prose (TCP, 128 tok)** | 56.79 tok/s | **84.66 tok/s** | **1.49×** | 2.65 |
+| **3. C Code Generation (Quicksort, 160 tok)** | 57.04 tok/s | **89.25 – 93.62 tok/s** | **1.56× – 1.64×** | 2.76 – 2.91 |
+| **4. Code Refactoring (Grounded, 160 tok)** | 52.79 tok/s | **101.45 tok/s** | **1.92×** | 4.68 |
+| **5. Verbatim JSON Edit (Grounded, 160 tok)** | 52.65 tok/s | **85.58 tok/s** | **1.63×** | 3.72 |
 
 ## Architecture & M5-Specific Design
 
-1. **Fused On-Chip SRAM MoE Layer (`moe_router_topk`, `moe_fused_gate_up_swiglu`, `moe_fused_down_reduce`, `moe_grouped_*`)**
+1. **Lossless Hybrid Speculative Decoding (`blk.40` MTP + 16-Gram Lookup + Zero-SRAM Verify)**
+   - **Native Qwen4 MTP (`blk.40`, `qwen4_mtp.m5bin` 472 MB):** Single QSA+MoE draft layer packed with `Q4_0` routed experts + top-65K frequency-ordered `Q4_0` draft LM head (auto-expands to full 248K for multilingual prompts) → **1.26 ms/draft** while asynchronously prefetching NVMe Engram rows on GCD.
+   - **Zero-SRAM, Zero-Spill Multi-Token Verify (`Verify B=4` in `25.5 ms` GPU, 3.3× faster than NAX `m16`):** Compile-time-unrolled `template<uint TB>` L1-resident `half4` 2-row-wide Q4_0 GEMV (`130 GB/s` = 85% of M5's 153 GB/s bus on LM head!), Split-K=2 Q8_0 GEMV, fused shared-expert Gate+Up+SwiGLU, and **indirect compacted MoE dispatch** with register-pinned `uint4` Q2 weights (launches only ~25 active experts instead of 256).
+   - **Non-Destructive Recurrent Rollback & Lazy MTP KV Sync:** `gdn_delta_rule_verify` and `ple_dilated_conv_add_verify` read untouched `S_in` and write post-`B` `S_out` (**0.000 ms pointer swap** on full accept; exact GPU rollback on partial accept). Accepted `(emb, h_trunk)` pairs are lazily queued from RAM and flushed inside the next MTP draft `d=0` command buffer.
+   - **Adaptive Depth-Ramped Confidence Gating:** Stops early on uncertain open-ended tokens to avoid sparse-MoE active-expert bloat, while extending to `K=5..7` on confident code/prose stretches. Exact greedy parity (`temp = 0`) and exact rejection sampling (`temp > 0`).
+
+2. **Fused On-Chip SRAM MoE Layer (`moe_router_topk`, `moe_fused_gate_up_swiglu`, `moe_fused_down_reduce`, `moe_grouped_*`)**
    - 32.2B routed experts (256 experts × 40 layers) are packed into a custom branchless **`M5_Q2_G128`** format (2.25 bits/weight via 4-iteration Alternating Least Squares MSE optimization → **9.06 GB** total).
    - **Decode:** Input activations (`2048 × fp32` = 8 KB) stay pinned in M5 threadgroup SRAM during gate/up/SwiGLU, and all `9 × 512` active expert intermediates (**18 KB < 32 KB** threadgroup SRAM) stay pinned on-chip during the `down_proj` weighted reduction — zero atomics, single output write.
-   - **Prefill:** Expert-grouped bucketing (`B = 128`) loads each active expert's `M5_Q2_G128` weights once for all tokens routed to it, while the shared expert and all dense projections run directly on **M5 GPU Neural Accelerators** via Metal 4 `mpp::tensor_ops::matmul2d`.
+   - **Prefill:** Expert-grouped bucketing (`B = 256`) loads each active expert's `M5_Q2_G128` weights once for all tokens routed to it, while the shared expert and all dense projections run directly on **M5 GPU Neural Accelerators** via Metal 4 `mpp::tensor_ops::matmul2d`.
 
-2. **Custom Fused Gated DeltaNet Kernel (`gdn_conv1d_silu`, `gdn_delta_rule_fused`, `gdn_delta_rule_batch`)**
+3. **Custom Fused Gated DeltaNet Kernel (`gdn_conv1d_silu`, `gdn_delta_rule_fused`, `gdn_delta_rule_batch`, `gdn_delta_rule_verify`)**
    - 30 of the 40 layers are Gated DeltaNet linear-attention layers (`32` V-heads, `16` QK-heads in tiled order `hv & 15`, `head_dim = 128`, fixed 60 MB FP32 state across all 30 layers regardless of context length).
    - One Metal threadgroup per V-head (128 threads = 1 column per thread) performs L2 normalization, delta-rule state update with coalesced 512-byte cache-line strides, and Qwen4's **sigmoid-gated** RMSNorm in one fused pass.
 
-3. **Zero-RAM NVMe Engram & Embedding Streamer (`src/engram.c`)**
+4. **Zero-RAM NVMe Engram & Embedding Streamer (`src/engram.c`)**
    - The **20B Layer-1 Engram table (11.52 GB `IQ4_NL`)** and **248K token embeddings (286 MB `IQ4_NL`)** are opened with **`fcntl(fd, F_NOCACHE, 1)`** so macOS's unified buffer cache never loads them into RAM or evicts GPU weights.
-   - Because Engram row hashes depend only on raw token IDs (8 bigram + 8 trigram rows with EOS window reset), a background prefetch worker dispatches all 16 NVMe `pread()` calls concurrently via GCD **before Layer 0 starts on GPU**, overlapping NVMe I/O with Layer 0 so the 2048-float Engram vector is ready in shared memory before Layer 1 begins.
+   - Because Engram row hashes depend only on raw token IDs (8 bigram + 8 trigram rows with EOS window reset), a background prefetch worker dispatches all 16 NVMe `pread()` calls concurrently via GCD **before Layer 0 starts on GPU** (and in parallel with MTP drafting during speculative decode), overlapping NVMe I/O so the 2048-float Engram vector is ready before Layer 1 begins.
 
-4. **Full Qwen4 Graph Support**
+5. **Full Qwen4 Graph Support**
    - **Hyper-Connections (`hc = 4`, `hc_lr = 256`):** Grouped RMSNorm, low-rank gated mixing, and `2 * sigmoid(inject)` residual scatter across all 40 layers + final HC output head.
    - **QSA Sparse Attention (10 layers):** Interleaved `[Q | gate]` projections, Q/K RMSNorm, partial split-half RoPE (`rope_dim = 64`, `theta = 1e7`), 4-token block mean-pooled MQA indexer (top-512 blocks = 2,048-token budget), and sigmoid output gating.
 
@@ -45,18 +62,19 @@ qwen4-m5-engine/
 ├── Makefile
 ├── src/
 │   ├── m5_format.h      # M5 binary format spec (Q4M5 / 4ENG / 4EMB / 4VOC) & quant structs
-│   ├── kernels.metal    # Bare-metal Metal 4 (MSL 4.0) kernels + mpp::tensor_ops::matmul2d
-│   ├── engine.h / .mm   # Objective-C++ Metal 4 runtime (zero-copy mmap, static shared arena)
+│   ├── kernels.metal    # Bare-metal Metal 4 (MSL 4.0) kernels + NAX matmul2d + zero-SRAM verify
+│   ├── engine.h / .mm   # Objective-C++ Metal 4 runtime (zero-copy mmap, hybrid MTP+N-gram spec)
 │   ├── engram.h / .c    # Zero-RAM F_NOCACHE NVMe Engram + embedding streamer & GCD prefetch
 │   ├── tokenizer.h / .c # Standalone C GPT-2 byte-level BPE tokenizer
-│   ├── server.h / .mm   # Bare-metal POSIX HTTP + SSE streaming chat server (warm multi-turn)
-│   └── main.mm          # CLI inference runner, benchmark harness & --serve launcher
+│   ├── server.h / .mm   # Bare-metal POSIX HTTP + SSE streaming chat server (warm speculative)
+│   └── main.mm          # CLI inference runner, --bench, --bench-suite, --profile-spec & --serve
 ├── web/
 │   └── index.html       # Zero-dependency dark-mode streaming Chat Web-App with per-reply tok/s
 ├── tools/
-│   └── pack_m5.c        # Multi-threaded C converter: GGUF -> M5-native packed binaries
+│   ├── pack_m5.c        # Multi-threaded C converter: GGUF -> M5-native core, Engram & MTP binaries
+│   └── gen_chart.py     # Generates docs/perf_progress.svg from benchmarks/history.json
 └── tests/
-    └── test_kernels.mm  # Numerical verification of every Metal 4 kernel on M5 GPU
+    └── test_kernels.mm  # 14 numerical verification tests of every Metal 4 kernel on M5 GPU
 ```
 
 ## Build & Run
@@ -64,7 +82,7 @@ qwen4-m5-engine/
 Only macOS 26 Command Line Tools (`clang` / `clang++`) are required — Metal 4 shaders compile at runtime via macOS's built-in Metal compiler (no full Xcode installation needed).
 
 ```bash
-# 1. Build packer, engine, and run Metal 4 GPU kernel unit tests
+# 1. Build packer, engine, and run all 14 Metal 4 GPU kernel unit tests
 make all test
 
 # 2. Download Qwen4-35B-A3B UD-Q4_K_S core + 20B IQ4_NL Engram GGUF shards into models/
@@ -77,11 +95,16 @@ curl -L -o models/qwen4-engram-src.gguf \
 # 3. Pack into M5-native binaries (10.56 GB GPU core + 11.52 GB NVMe Engram + 286 MB NVMe embed + 8 MB vocab)
 ./build/pack_m5 models/qwen4-core-src.gguf models/qwen4-engram-src.gguf models/
 
-# 4. Launch lightweight local Chat Web-App (streaming SSE + per-reply tok/s, weights stay warm!)
+# 3b. Pack Qwen4's native blk.40 MTP draft layer (472 MB Q4_0 experts -> enables hybrid speculative decode!)
+./build/pack_m5 --mtp-only models/qwen4-core-src.gguf models/
+
+# 4. Launch lightweight local Chat Web-App (streaming SSE + speculative decode + per-reply tok/s!)
 ./build/qwen4_m5 --serve --port 8080
 # Then open http://127.0.0.1:8080 in your browser (or run `make serve`)
 
-# 5. Or run CLI inference / warm benchmark directly
+# 5. Or run CLI inference, warm --bench, 5-workload --bench-suite, or --profile-spec
 ./build/qwen4_m5 -m models -p "Explain in three crisp sentences how Mixture-of-Experts models save compute." -n 128 -t 0.0
 ./build/qwen4_m5 -m models --bench -n 96 -t 0.0
+./build/qwen4_m5 -m models --bench-suite -t 0.0
+./build/qwen4_m5 -m models --profile-spec
 ```

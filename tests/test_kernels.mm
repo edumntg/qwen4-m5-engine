@@ -775,6 +775,292 @@ int main() {
             if (da >= 1e-4f) return 1;
         }
 
+        // --------------------------------------------------------------------
+        // Test 8: Speculative Zero-SRAM Half4 Multi-Token GEMV (Q4_0 wide + Q8_0 Split-K)
+        // --------------------------------------------------------------------
+        {
+            const uint32_t B = 4, K = 2048, N = 256;
+            const float scale = 0.25f;
+            id<MTLBuffer> bWq4 = [dev newBufferWithLength:(size_t)N * (K/32) * 18 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bWq8 = [dev newBufferWithLength:(size_t)N * (K/32) * 34 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bXh  = [dev newBufferWithLength:(size_t)B * K * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bYq4 = [dev newBufferWithLength:(size_t)B * N * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bYq8 = [dev newBufferWithLength:(size_t)B * N * 4 options:MTLResourceStorageModeShared];
+
+            __fp16 *xh = (__fp16 *)bXh.contents;
+            for (uint32_t i = 0; i < B * K; ++i) xh[i] = (__fp16)(randf() * 0.5f);
+
+            float *w_tmp = (float *)malloc(K * 4);
+            float *w_dq  = (float *)malloc(K * 4);
+            float *ref4  = (float *)calloc(B * N, 4);
+            float *ref8  = (float *)calloc(B * N, 4);
+
+            for (uint32_t r = 0; r < N; ++r) {
+                for (uint32_t j = 0; j < K; ++j) w_tmp[j] = randf() * 0.25f;
+                m5_block_q4_0 *q4 = (m5_block_q4_0 *)((uint8_t *)bWq4.contents + (size_t)r * (K/32) * 18);
+                quant_q4_0(w_tmp, q4, K);
+                dequant_q4_0(q4, w_dq, K);
+                for (uint32_t t = 0; t < B; ++t) {
+                    float s = 0; for (uint32_t j = 0; j < K; ++j) s += w_dq[j] * (float)xh[t * K + j];
+                    ref4[t * N + r] = s * scale;
+                }
+
+                // Pack Q8_0 block directly
+                m5_block_q8_0 *q8 = (m5_block_q8_0 *)((uint8_t *)bWq8.contents + (size_t)r * (K/32) * 34);
+                for (uint32_t b = 0; b < K / 32; ++b) {
+                    float amax = 0;
+                    for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(w_tmp[b*32+j]));
+                    float d = amax / 127.0f;
+                    q8[b].d = f32_to_fp16(d);
+                    float d_h = fp16_to_f32(q8[b].d);
+                    float id = (d_h > 0) ? (1.0f / d_h) : 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        int v = (int)lrintf(w_tmp[b*32+j] * id);
+                        if (v < -127) v = -127; if (v > 127) v = 127;
+                        q8[b].qs[j] = (int8_t)v;
+                        w_dq[b*32+j] = d_h * (float)q8[b].qs[j];
+                    }
+                }
+                for (uint32_t t = 0; t < B; ++t) {
+                    float s = 0; for (uint32_t j = 0; j < K; ++j) s += w_dq[j] * (float)xh[t * K + j];
+                    ref8[t * N + r] = s * scale;
+                }
+            }
+
+            id<MTLComputePipelineState> pQ4 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gemv_q4_wide_h_b4"] error:&err];
+            id<MTLComputePipelineState> pQ8 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gemv_q8_wk_h_b4"] error:&err];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pQ4];
+            [enc setBuffer:bWq4 offset:0 atIndex:0]; [enc setBuffer:bXh offset:0 atIndex:1]; [enc setBuffer:bYq4 offset:0 atIndex:2];
+            [enc setBytes:&K length:4 atIndex:3]; [enc setBytes:&N length:4 atIndex:4]; [enc setBytes:&scale length:4 atIndex:5];
+            [enc setBytes:&K length:4 atIndex:6]; [enc setBytes:&N length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:pQ8];
+            [enc setBuffer:bWq8 offset:0 atIndex:0]; [enc setBuffer:bXh offset:0 atIndex:1]; [enc setBuffer:bYq8 offset:0 atIndex:2];
+            [enc setBytes:&K length:4 atIndex:3]; [enc setBytes:&N length:4 atIndex:4]; [enc setBytes:&scale length:4 atIndex:5];
+            [enc setBytes:&K length:4 atIndex:6]; [enc setBytes:&N length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 1) / 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            float d4 = max_abs_diff((float *)bYq4.contents, ref4, B * N);
+            float d8 = max_abs_diff((float *)bYq8.contents, ref8, B * N);
+            printf("[%s] gemv_verify_half4 (Q4_0 wide + Q8_0 Split-K B=4): q4_diff=%.6f q8_diff=%.6f\n",
+                   (d4 < 1e-2f && d8 < 1e-2f) ? "PASS" : "FAIL", d4, d8);
+            free(w_tmp); free(w_dq); free(ref4); free(ref8);
+            if (d4 >= 1e-2f || d8 >= 1e-2f) return 1;
+        }
+
+        // --------------------------------------------------------------------
+        // Test 9: Compacted Indirect MoE Verify (GU + DN + Fused Shared Expert)
+        // --------------------------------------------------------------------
+        {
+            const uint32_t B = 4, NEXP = 16;
+            id<MTLBuffer> bXh   = [dev newBufferWithLength:B*2048*2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bWge  = [dev newBufferWithLength:(size_t)NEXP*512*16*36 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bWue  = [dev newBufferWithLength:(size_t)NEXP*512*16*36 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bWde  = [dev newBufferWithLength:(size_t)NEXP*2048*4*36 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bWgs  = [dev newBufferWithLength:512*64*18 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bWus  = [dev newBufferWithLength:512*64*18 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bIds  = [dev newBufferWithLength:B*8*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bCnt  = [dev newBufferWithLength:256*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bTok  = [dev newBufferWithLength:256*256*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSlot = [dev newBufferWithLength:256*256*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bAct  = [dev newBufferWithLength:256*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bInd  = [dev newBufferWithLength:6*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bInt  = [dev newBufferWithLength:B*8*512*2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSOut = [dev newBufferWithLength:B*8*2048*2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bShY  = [dev newBufferWithLength:B*512*2 options:MTLResourceStorageModeShared];
+
+            __fp16 *xh = (__fp16 *)bXh.contents;
+            for (uint32_t i = 0; i < B * 2048; ++i) xh[i] = (__fp16)(randf() * 0.4f);
+            uint32_t *ids = (uint32_t *)bIds.contents;
+            for (uint32_t b = 0; b < B; ++b)
+                for (uint32_t k = 0; k < 8; ++k) ids[b * 8 + k] = (b * 3 + k) % NEXP;
+
+            float tmp[2048], dq[2048];
+            for (uint32_t e = 0; e < NEXP; ++e) {
+                for (int r = 0; r < 512; ++r) {
+                    for (int j = 0; j < 2048; ++j) tmp[j] = randf() * 0.2f;
+                    quant_q2_g128(tmp, (m5_block_q2_g128 *)((uint8_t *)bWge.contents + ((size_t)e*512+r)*16*36), 2048);
+                    for (int j = 0; j < 2048; ++j) tmp[j] = randf() * 0.2f;
+                    quant_q2_g128(tmp, (m5_block_q2_g128 *)((uint8_t *)bWue.contents + ((size_t)e*512+r)*16*36), 2048);
+                }
+                for (int r = 0; r < 2048; ++r) {
+                    for (int j = 0; j < 512; ++j) tmp[j] = randf() * 0.2f;
+                    quant_q2_g128(tmp, (m5_block_q2_g128 *)((uint8_t *)bWde.contents + ((size_t)e*2048+r)*4*36), 512);
+                }
+            }
+            for (int r = 0; r < 512; ++r) {
+                for (int j = 0; j < 2048; ++j) tmp[j] = randf() * 0.2f;
+                quant_q4_0(tmp, (m5_block_q4_0 *)((uint8_t *)bWgs.contents + r*64*18), 2048);
+                for (int j = 0; j < 2048; ++j) tmp[j] = randf() * 0.2f;
+                quant_q4_0(tmp, (m5_block_q4_0 *)((uint8_t *)bWus.contents + r*64*18), 2048);
+            }
+
+            id<MTLComputePipelineState> pB  = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_build_buckets_compact"] error:&err];
+            id<MTLComputePipelineState> pGU = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_verify_gate_up_compact"] error:&err];
+            id<MTLComputePipelineState> pDN = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_verify_down_compact"] error:&err];
+            id<MTLComputePipelineState> pSH = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_sh_gu_b4"] error:&err];
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pB];
+            [enc setBuffer:bIds offset:0 atIndex:0]; [enc setBuffer:bCnt offset:0 atIndex:1];
+            [enc setBuffer:bTok offset:0 atIndex:2]; [enc setBuffer:bSlot offset:0 atIndex:3];
+            [enc setBuffer:bAct offset:0 atIndex:4]; [enc setBuffer:bInd offset:0 atIndex:5];
+            [enc setBytes:&B length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:pGU];
+            [enc setBuffer:bXh offset:0 atIndex:0]; [enc setBuffer:bWge offset:0 atIndex:1];
+            [enc setBuffer:bWue offset:0 atIndex:2]; [enc setBuffer:bCnt offset:0 atIndex:3];
+            [enc setBuffer:bTok offset:0 atIndex:4]; [enc setBuffer:bSlot offset:0 atIndex:5];
+            [enc setBuffer:bAct offset:0 atIndex:6]; [enc setBuffer:bInt offset:0 atIndex:7];
+            [enc dispatchThreadgroupsWithIndirectBuffer:bInd indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:pDN];
+            [enc setBuffer:bInt offset:0 atIndex:0]; [enc setBuffer:bWde offset:0 atIndex:1];
+            [enc setBuffer:bCnt offset:0 atIndex:2]; [enc setBuffer:bTok offset:0 atIndex:3];
+            [enc setBuffer:bSlot offset:0 atIndex:4]; [enc setBuffer:bAct offset:0 atIndex:5];
+            [enc setBuffer:bSOut offset:0 atIndex:6];
+            [enc dispatchThreadgroupsWithIndirectBuffer:bInd indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:pSH];
+            [enc setBuffer:bWgs offset:0 atIndex:0]; [enc setBuffer:bWus offset:0 atIndex:1];
+            [enc setBuffer:bXh  offset:0 atIndex:2]; [enc setBuffer:bShY offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(512 / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            float *int_ref = (float *)calloc(B * 8 * 512, 4);
+            float *dn_ref  = (float *)calloc(B * 8 * 2048, 4);
+            float *sh_ref  = (float *)calloc(B * 512, 4);
+            for (uint32_t b = 0; b < B; ++b) {
+                for (uint32_t k = 0; k < 8; ++k) {
+                    uint32_t eid = ids[b * 8 + k];
+                    for (int r = 0; r < 512; ++r) {
+                        dequant_q2_g128((m5_block_q2_g128 *)((uint8_t *)bWge.contents + ((size_t)eid*512+r)*16*36), dq, 2048);
+                        float g = 0; for (int j = 0; j < 2048; ++j) g += dq[j] * (float)xh[b*2048+j];
+                        dequant_q2_g128((m5_block_q2_g128 *)((uint8_t *)bWue.contents + ((size_t)eid*512+r)*16*36), dq, 2048);
+                        float u = 0; for (int j = 0; j < 2048; ++j) u += dq[j] * (float)xh[b*2048+j];
+                        int_ref[(b*8+k)*512 + r] = (float)(__fp16)(ref_silu(g) * u);
+                    }
+                    for (int r = 0; r < 2048; ++r) {
+                        dequant_q2_g128((m5_block_q2_g128 *)((uint8_t *)bWde.contents + ((size_t)eid*2048+r)*4*36), dq, 512);
+                        float d = 0; for (int j = 0; j < 512; ++j) d += dq[j] * int_ref[(b*8+k)*512 + j];
+                        dn_ref[(b*8+k)*2048 + r] = (float)(__fp16)d;
+                    }
+                }
+                for (int r = 0; r < 512; ++r) {
+                    dequant_q4_0((m5_block_q4_0 *)((uint8_t *)bWgs.contents + r*64*18), dq, 2048);
+                    float g = 0; for (int j = 0; j < 2048; ++j) g += dq[j] * (float)xh[b*2048+j];
+                    dequant_q4_0((m5_block_q4_0 *)((uint8_t *)bWus.contents + r*64*18), dq, 2048);
+                    float u = 0; for (int j = 0; j < 2048; ++j) u += dq[j] * (float)xh[b*2048+j];
+                    sh_ref[b*512 + r] = (float)(__fp16)(ref_silu(g) * u);
+                }
+            }
+            float *int_g = (float *)malloc(B*8*512*4), *dn_g = (float *)malloc(B*8*2048*4), *sh_g = (float *)malloc(B*512*4);
+            for (uint32_t i = 0; i < B*8*512;  ++i) int_g[i] = (float)((const __fp16 *)bInt.contents)[i];
+            for (uint32_t i = 0; i < B*8*2048; ++i) dn_g[i]  = (float)((const __fp16 *)bSOut.contents)[i];
+            for (uint32_t i = 0; i < B*512;    ++i) sh_g[i]  = (float)((const __fp16 *)bShY.contents)[i];
+            float d_gu = max_abs_diff(int_g, int_ref, B*8*512);
+            float d_dn = max_abs_diff(dn_g,  dn_ref,  B*8*2048);
+            float d_sh = max_abs_diff(sh_g,  sh_ref,  B*512);
+            printf("[%s] moe_verify_compact (Indirect Q2_G128 + Fused Shared B=4): gu=%.6f dn=%.6f sh=%.6f\n",
+                   (d_gu < 3e-2f && d_dn < 5e-2f && d_sh < 3e-2f) ? "PASS" : "FAIL", d_gu, d_dn, d_sh);
+            free(int_ref); free(dn_ref); free(sh_ref); free(int_g); free(dn_g); free(sh_g);
+            if (d_gu >= 3e-2f || d_dn >= 5e-2f || d_sh >= 3e-2f) return 1;
+        }
+
+        // --------------------------------------------------------------------
+        // Test 10: Non-Destructive GDN Speculative Verify & Partial-Accept Rollback
+        // --------------------------------------------------------------------
+        {
+            const uint32_t B = 4, n_keep = 2, wo1 = 1u, wo0 = 0u;
+            id<MTLBuffer> bQKV = [dev newBufferWithLength:B*8192*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bBA  = [dev newBufferWithLength:B*64*4   options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bDt  = [dev newBufferWithLength:32*4     options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bA   = [dev newBufferWithLength:32*4     options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSin = [dev newBufferWithLength:32*128*128*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSou = [dev newBufferWithLength:32*128*128*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOut = [dev newBufferWithLength:B*4096*4 options:MTLResourceStorageModeShared];
+
+            float *qkv = (float *)bQKV.contents, *ba = (float *)bBA.contents;
+            float *dt = (float *)bDt.contents, *a_ = (float *)bA.contents, *sin_ = (float *)bSin.contents;
+            for (uint32_t i = 0; i < B*8192; ++i) qkv[i] = randf() * 0.5f;
+            for (uint32_t i = 0; i < B*64; ++i)   ba[i]  = randf() * 0.5f;
+            for (int i = 0; i < 32; ++i) { dt[i] = -0.5f; a_[i] = -0.3f; }
+            for (int i = 0; i < 32*128*128; ++i) sin_[i] = randf() * 0.1f;
+
+            float *S_orig = (float *)malloc(32*128*128*4);
+            float *S_ref2 = (float *)malloc(32*128*128*4);
+            float *S_ref4 = (float *)malloc(32*128*128*4);
+            memcpy(S_orig, sin_, 32*128*128*4);
+            memcpy(S_ref4, sin_, 32*128*128*4);
+
+            for (uint32_t t = 0; t < B; ++t) {
+                for (int hv = 0; hv < 32; ++hv) {
+                    int hq = hv & 15;
+                    float qv[128], kv[128], vv[128];
+                    float sq = 0, sk = 0;
+                    for (int j = 0; j < 128; ++j) {
+                        qv[j] = qkv[t*8192 + hq*128 + j];
+                        kv[j] = qkv[t*8192 + 2048 + hq*128 + j];
+                        vv[j] = qkv[t*8192 + 4096 + hv*128 + j];
+                        sq += qv[j]*qv[j]; sk += kv[j]*kv[j];
+                    }
+                    float iq = 1.0f / sqrtf(sq + 1e-6f) / sqrtf(128.0f);
+                    float ik = 1.0f / sqrtf(sk + 1e-6f);
+                    for (int j = 0; j < 128; ++j) { qv[j] *= iq; kv[j] *= ik; }
+                    float beta  = ref_sigmoid(ba[t*64 + hv]);
+                    float alpha = ba[t*64 + 32 + hv] + dt[hv];
+                    float g     = expf(a_[hv] * logf(1.0f + expf(alpha)));
+                    float *St = S_ref4 + hv * 128 * 128;
+                    for (int dv = 0; dv < 128; ++dv) {
+                        float kv_r = 0;
+                        for (int dk = 0; dk < 128; ++dk) { St[dk*128+dv] *= g; kv_r += St[dk*128+dv] * kv[dk]; }
+                        float delta = (vv[dv] - kv_r) * beta;
+                        for (int dk = 0; dk < 128; ++dk) St[dk*128+dv] += delta * kv[dk];
+                    }
+                }
+                if (t + 1 == n_keep) memcpy(S_ref2, S_ref4, 32*128*128*4);
+            }
+
+            id<MTLComputePipelineState> pV = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gdn_delta_rule_verify"] error:&err];
+            // Step 1: Non-destructive verify (S_in -> S_out)
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pV];
+            [enc setBuffer:bQKV offset:0 atIndex:0]; [enc setBuffer:bBA offset:0 atIndex:1];
+            [enc setBuffer:bDt offset:0 atIndex:2];  [enc setBuffer:bA offset:0 atIndex:3];
+            [enc setBuffer:bSin offset:0 atIndex:4]; [enc setBuffer:bSou offset:0 atIndex:5];
+            [enc setBuffer:bOut offset:0 atIndex:6]; [enc setBytes:&B length:4 atIndex:7]; [enc setBytes:&wo1 length:4 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            float d_untouched = max_abs_diff((float *)bSin.contents, S_orig, 32*128*128);
+            float d_full      = max_abs_diff((float *)bSou.contents, S_ref4, 32*128*128);
+
+            // Step 2: Partial-accept in-place rollback commit (n_keep = 2 on untouched S_in!)
+            cb = [q commandBuffer];
+            enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pV];
+            [enc setBuffer:bQKV offset:0 atIndex:0]; [enc setBuffer:bBA offset:0 atIndex:1];
+            [enc setBuffer:bDt offset:0 atIndex:2];  [enc setBuffer:bA offset:0 atIndex:3];
+            [enc setBuffer:bSin offset:0 atIndex:4]; [enc setBuffer:bSin offset:0 atIndex:5];
+            [enc setBuffer:bOut offset:0 atIndex:6]; [enc setBytes:&n_keep length:4 atIndex:7]; [enc setBytes:&wo0 length:4 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            float d_partial = max_abs_diff((float *)bSin.contents, S_ref2, 32*128*128);
+            printf("[%s] gdn_delta_rule_verify (Non-Destructive + Rollback): untouched=%.6f full=%.6f partial=%.6f\n",
+                   (d_untouched == 0.0f && d_full < 1e-4f && d_partial < 1e-4f) ? "PASS" : "FAIL",
+                   d_untouched, d_full, d_partial);
+            free(S_orig); free(S_ref2); free(S_ref4);
+            if (d_untouched != 0.0f || d_full >= 1e-4f || d_partial >= 1e-4f) return 1;
+        }
+
         printf("\nALL M5 METAL 4 KERNEL TESTS PASSED!\n");
     }
     return 0;
