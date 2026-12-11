@@ -47,7 +47,7 @@ def render_panel(
     while ymax < max(vals) * 1.12:
         ymax += step
 
-    pad_l, pad_r, pad_t, pad_b = 58, 56, 54, 92
+    pad_l, pad_r, pad_t, pad_b = 66, 56, 54, 92
     pw = w - pad_l - pad_r
     ph = h - pad_t - pad_b
     px0 = x0 + pad_l
@@ -211,8 +211,8 @@ def main():
     </linearGradient>
   </defs>
   <rect width="{W}" height="{H}" rx="14" fill="#0d1117"/>
-  <text x="24" y="32" fill="#f0f6fc" font-size="18" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Qwen4-35B-A3B (+ 20B Engram) on Apple M5 16GB — Optimization Progress</text>
-  <text x="24" y="50" fill="#8b949e" font-size="11.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Bare-metal C + Metal 4 (MSL 4.0) · Warm 148-tok prefill &amp; 96-tok --bench decode · 10.1–10.7 GB Metal GPU · 0 MB Engram RAM (F_NOCACHE NVMe)</text>
+  <text x="24" y="32" fill="#f0f6fc" font-size="18" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Qwen4-35B-A3B (+ 20B Engram) on Apple M5 16GB: Optimization Progress</text>
+  <text x="24" y="50" fill="#8b949e" font-size="11.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Bare-metal C + Metal 4 (MSL 4.0) · Warm 148-tok prefill &amp; 96-tok --bench decode · 10.1-10.7 GB Metal GPU · 0 MB Engram RAM (F_NOCACHE NVMe)</text>
   {render_panel(entries, "prefill_tps", "Reading Speed (Prefill)", "Warm 148-token prompt via M5 GPU Neural Accelerators (tok/s, up to 463.7 tok/s on 252-tok prompts)", "#58a6ff", "gradPrefill", 20, y_p1, panel_w, panel_h)}
   {render_panel(entries, "decode_tps", "Writing Speed (Decode)", "Lossless --bench token generation (tok/s · up to 93.6 tok/s C codegen, 101.5 tok/s code refactoring)", "#3fb950", "gradDecode", 20, y_p2, panel_w, panel_h)}
   {log_svg}
