@@ -10,6 +10,7 @@
 #include "engram.h"
 
 #include <stdio.h>
+#include <algorithm>
 #include <vector>
 #include <stdlib.h>
 #include <string.h>
@@ -2539,7 +2540,9 @@ int q4_engine_has_mtp(q4_engine_t *e) {
 void q4_engine_set_mtp_config(q4_engine_t *e, int pos_offset, int use_q2_lm, float min_margin) {
     if (!e) return;
     e->mtp_pos_offset = pos_offset;
-    e->mtp_use_q2_lm  = use_q2_lm;
+    e->mtp_use_q2_lm = use_q2_lm && e->output_q2_w.buf != nil;
+    if (use_q2_lm && !e->mtp_use_q2_lm)
+        fprintf(stderr, "[engine] output_q2.weight unavailable, using Q4_0 for MTP drafts.\n");
     e->mtp_min_margin = min_margin;
 }
 
@@ -3557,23 +3560,30 @@ void q4_engine_profile_spec(q4_engine_t *e) {
 
         // 3. MTP 1-step draft (Q4_0 vs Q2_G128 LM head)
         if (e->has_mtp) {
-            memcpy(e->buf_mtp_h_cur.contents, e->buf_mtp_h_last.contents, Q4_HC_DIM * 4);
-            e->mtp_use_q2_lm = 0;
-            float m0 = 0, m1 = 0;
-            double d0 = eng_now_ms();
-            int32_t tq4 = run_mtp_draft_step(e, toks[0], 64, &m0);
-            double dt_q4 = eng_now_ms() - d0;
-
-            memcpy(e->buf_mtp_h_cur.contents, e->buf_mtp_h_last.contents, Q4_HC_DIM * 4);
-            e->mtp_use_q2_lm = 1;
-            double d1 = eng_now_ms();
-            int32_t tq2 = run_mtp_draft_step(e, toks[0], 64, &m1);
-            double dt_q2 = eng_now_ms() - d1;
-            e->mtp_use_q2_lm = 0;
-
-            printf("  MTP 1-step draft (Q4_0 LM):  %6.2f ms (tok=%d, margin=%.2f)\n", dt_q4, tq4, m0);
-            printf("  MTP 1-step draft (Q2   LM):  %6.2f ms (tok=%d, margin=%.2f, same=%s)\n",
-                   dt_q2, tq2, m1, (tq4 == tq2) ? "YES" : "NO");
+            int saved_q2 = e->mtp_use_q2_lm;
+            int32_t first = -1;
+            for (int q2 = 0; q2 <= 1; ++q2) {
+                if (q2 && !e->output_q2_w.buf) {
+                    printf("  MTP Q2_G128 LM unavailable (missing output_q2.weight)\n");
+                    break;
+                }
+                e->mtp_use_q2_lm = q2;
+                float margin = 0;
+                double samples[5];
+                int32_t token = -1;
+                for (int trial = 0; trial < 6; ++trial) {
+                    memcpy(e->buf_mtp_h_cur.contents, e->buf_mtp_h_last.contents, Q4_HC_DIM * 4);
+                    double start = eng_now_ms();
+                    token = run_mtp_draft_step(e, toks[0], 64, &margin);
+                    if (trial) samples[trial - 1] = eng_now_ms() - start;
+                }
+                std::sort(samples, samples + 5);
+                if (!q2) first = token;
+                printf("  MTP 1-step median (%s LM): %.2f ms (tok=%d, margin=%.2f%s)\n",
+                       q2 ? "Q2_G128" : "Q4_0", samples[2], token, margin,
+                       q2 ? (token == first ? ", same=YES" : ", same=NO") : "");
+            }
+            e->mtp_use_q2_lm = saved_q2;
         }
     }
 }

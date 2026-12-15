@@ -43,3 +43,13 @@ test: build/test_kernels
 
 clean:
 	rm -rf build
+
+.PHONY: bench-verify
+build/bench_verify: benchmarks/verify.mm src/m5_format.h | build
+	$(CXX) $(OBJCXX) $< $(FRAMEWORKS) -o $@
+
+bench-verify: build/bench_verify build/bench_guard
+	./build/bench_guard ./build/bench_verify $(CANDIDATE)
+
+build/bench_guard: benchmarks/guard.mm | build
+	$(CXX) $(OBJCXX) $< -framework Foundation -o $@

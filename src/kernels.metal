@@ -4134,9 +4134,16 @@ kernel void moe_build_buckets_compact(
     }
 }
 
-// Compacted Indirect Zero-SRAM Register-Pinned Gate+Up+SwiGLU!
-// Loads 16 bytes of gate + 16 bytes of up Q2 weights ONCE into uint4 registers outside the token loop!
-// -> ZERO redundant DRAM/L2 weight reads when cnt >= 2, and 128-bit coalesced vector loads!
+// Expand all four 2-bit fields with one indexed load. Keep the 2 KiB
+// table in constant memory and the channel order used by Q2_G128.
+#define Q2_ROW(y,z,w) half4(0,y,z,w), half4(1,y,z,w), half4(2,y,z,w), half4(3,y,z,w)
+#define Q2_TILE(z,w) Q2_ROW(0,z,w), Q2_ROW(1,z,w), Q2_ROW(2,z,w), Q2_ROW(3,z,w)
+#define Q2_PAGE(w) Q2_TILE(0,w), Q2_TILE(1,w), Q2_TILE(2,w), Q2_TILE(3,w)
+constant half4 q2lut[256] = { Q2_PAGE(0), Q2_PAGE(1), Q2_PAGE(2), Q2_PAGE(3) };
+#undef Q2_PAGE
+#undef Q2_TILE
+#undef Q2_ROW
+
 kernel void moe_verify_gate_up_compact(
     device const half    *X_f16       [[buffer(0)]], // [B, 2048] FP16
     device const uint8_t *w_gate_exp  [[buffer(1)]],
@@ -4182,9 +4189,9 @@ kernel void moe_verify_gate_up_compact(
                 half4 xv = x[w * 4 + j];
                 sx += float(xv.x + xv.y) + float(xv.z + xv.w);
                 uint qg = (wg_u >> (j * 8)) & 0xFFu;
-                ag += float(dot(half4(half((qg >> 0) & 3u), half((qg >> 2) & 3u), half((qg >> 4) & 3u), half((qg >> 6) & 3u)), xv));
+                ag += float(dot(q2lut[qg], xv));
                 uint qu = (wu_u >> (j * 8)) & 0xFFu;
-                au += float(dot(half4(half((qu >> 0) & 3u), half((qu >> 2) & 3u), half((qu >> 4) & 3u), half((qu >> 6) & 3u)), xv));
+                au += float(dot(q2lut[qu], xv));
             }
         }
         float vg = simd_sum(fma(dg, ag, mg * sx));
@@ -4237,9 +4244,9 @@ kernel void moe_verify_down_compact(
             half4 xv = x[g];
             sx += float(xv.x + xv.y) + float(xv.z + xv.w);
             uint q0 = (w0_u >> (g * 8)) & 0xFFu;
-            a0 += float(dot(half4(half((q0 >> 0) & 3u), half((q0 >> 2) & 3u), half((q0 >> 4) & 3u), half((q0 >> 6) & 3u)), xv));
+            a0 += float(dot(q2lut[q0], xv));
             uint q1 = (w1_u >> (g * 8)) & 0xFFu;
-            a1 += float(dot(half4(half((q1 >> 0) & 3u), half((q1 >> 2) & 3u), half((q1 >> 4) & 3u), half((q1 >> 6) & 3u)), xv));
+            a1 += float(dot(q2lut[q1], xv));
         }
         float v0 = simd_sum(fma(d0, a0, m0 * sx));
         float v1 = simd_sum(fma(d1, a1, m1 * sx));
