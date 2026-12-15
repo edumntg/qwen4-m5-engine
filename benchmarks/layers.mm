@@ -1,0 +1,137 @@
+// Build as a standalone executable to reuse the private production encoders.
+// The staged engine is never exposed to callers of the normal inference API.
+#include "../src/engine.mm"
+#include "../src/tokenizer.h"
+
+static void check(bool ok, const char *what) {
+    if (!ok) { fprintf(stderr, "%s\n", what); exit(1); }
+}
+
+static double submit(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc) {
+    [enc endEncoding];
+    double ms = gpu_ms(cb);
+    check(cb.status == MTLCommandBufferStatusCompleted, cb.error.localizedDescription.UTF8String);
+    return ms;
+}
+
+struct Pass {
+    uint32_t rows;
+    id<MTLBuffer> residual = nil, normalized = nil;
+    double layers = 0, head = 0;
+};
+
+// Routers are converted to FP16 at engine creation. Small tensors include
+// the next layer's normalization weights consumed by the current layer.
+static bool staged(const m5_tensor_entry_t &w) {
+    return w.nbytes >= 512 * 1024 && !strstr(w.name, ".ffn_gate_inp.weight");
+}
+
+static void stage_layer(q4_engine_t *e, int layer, id<MTLBuffer> arena) {
+    auto header = (const m5_core_header_t *)e->core_mmap;
+    auto entries = (const m5_tensor_entry_t *)(header + 1);
+    size_t cursor = 0;
+    for (uint32_t i = 0; i < header->n_tensors; ++i) {
+        const auto &w = entries[i];
+        int index = -1;
+        if (!staged(w)) continue;
+        sscanf(w.name, "blk.%d.", &index);
+        if (index != layer) continue;
+        check(cursor <= arena.length && w.nbytes <= arena.length - cursor &&
+              w.offset <= e->core_size && w.nbytes <= e->core_size - w.offset, "Invalid tensor range");
+        check(pread(e->core_fd, (uint8_t *)arena.contents + cursor, w.nbytes, w.offset) ==
+              (ssize_t)w.nbytes, "Short weight read");
+        TensorRef ref;
+        ref.buf = arena;
+        ref.offset = cursor;
+        ref.dtype = w.dtype;
+        memcpy(ref.dims, w.dims, sizeof(ref.dims));
+        bind_tensor(e, w.name, ref);
+        cursor = (cursor + w.nbytes + 255) & ~size_t(255);
+    }
+    check(cursor != 0, "Missing layer tensors");
+}
+
+static void profile(q4_engine_t *e, const int32_t *tokens, int n) {
+    // The last eight tokens are a fixed continuation. Every pass starts from
+    // the same recurrent state. The prefill pass advances it once per layer.
+    const int prefix = n - 8;
+    Pass passes[] = {{(uint32_t)prefix}, {2}, {3}, {4}, {6}, {8}};
+    for (auto &p : passes) {
+        p.residual = alloc_shared(e->dev, p.rows * Q4_HC_DIM * 4);
+        p.normalized = alloc_shared(e->dev, p.rows * Q4_HC_DIM * 2);
+        int off = &p == passes ? 0 : prefix;
+        embed_lookup_batch(&e->engram, tokens + off, p.rows, (float *)e->b_emb.contents);
+        auto cb = [e->queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:e->pso_hc_init_b];
+        [enc setBuffer:e->b_emb offset:0 atIndex:0];
+        [enc setBuffer:p.residual offset:0 atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 256, p.rows, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        submit(cb, enc);
+    }
+    std::vector<float> ple(n * Q4_HIDDEN);
+    engram_lookup_batch(&e->engram, tokens, n, -1, -1, ple.data());
+    // Enough for the output head or a full MoE layer, whichever is larger.
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> arena = alloc_shared(e->dev, 288UL << 20);
+    for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
+        @autoreleasepool {
+            stage_layer(e, il, arena);
+            auto norm = il == 0 ? nullptr : il+1 < Q4_NUM_LAYERS ? &e->layers[il+1].hc_attn_norm : &e->output_hc_norm;
+            for (auto &p : passes) {
+                bool prefill = &p == passes;
+                e->b_res_hc = p.residual;
+                e->b_xn = p.normalized;
+                if (il == Q4_PLE_LAYER_ID)
+                    memcpy(e->b_ple_emb.contents, ple.data() + (prefill ? 0 : prefix * Q4_HIDDEN),
+                           p.rows * Q4_HIDDEN * sizeof(float));
+                auto cb = [e->queue commandBuffer];
+                auto enc = [cb computeCommandEncoder];
+                if (prefill) encode_layer_batch(e, enc, il, 0, p.rows, il > 1, norm);
+                else encode_layer_verify_fast(e, enc, il, prefix, p.rows, il > 1, norm);
+                p.layers += submit(cb, enc);
+            }
+        }
+    }
+    stage_layer(e, -1, arena);
+    double gpu;
+    q4_engine_memory_stats(e, nullptr, &gpu);
+    printf("Staged verification, prefix=%d tokens, Metal %.2f GiB. GPU times exclude weight reads.\n", prefix, gpu);
+    int32_t reference[8];
+    constexpr int last = sizeof(passes) / sizeof(passes[0]) - 1;
+    for (int i = last; i > 0; --i) {
+        auto &p = passes[i];
+        e->b_res_hc = p.residual;
+        e->b_xn = p.normalized;
+        auto cb = [e->queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        encode_hc_mix_verify_fast(e, enc, e->output_hc_norm, e->output_hc_down, e->output_hc_up, p.rows, true, false);
+        encode_gemv_q4_wide_h(e, enc, e->output_w, e->b_f16_tmp, Q4_HIDDEN, e->b_logits,
+                              Q4_VOCAB_SIZE, p.rows, Q4_HIDDEN, Q4_VOCAB_SIZE, 1.f);
+        encode_gpu_argmax_batch(e, enc, e->b_logits, p.rows);
+        p.head = submit(cb, enc);
+        auto ids = (const int32_t *)e->b_argmax_out.contents;
+        if (i == last) memcpy(reference, ids, sizeof(reference));
+        printf("B=%u layers=%.3f ms head=%.3f ms total=%.3f ms ids", p.rows, p.layers, p.head, p.layers+p.head);
+        for (unsigned j = 0; j < p.rows; ++j) printf(" %d", ids[j]);
+        puts("");
+        check(!memcmp(ids, reference, p.rows * sizeof(int32_t)), "Inconsistent greedy prefix across batch sizes");
+    }
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        q4_tokenizer_t tok;
+        check(q4_tokenizer_load(&tok, "models/qwen4_vocab.bin") == 0, "Missing vocabulary");
+        int32_t tokens[257];
+        const char *text = argc > 1 ? argv[1] :
+            "Explain how a CPU and GPU can share physical memory. A computer with unified memory can";
+        int n = q4_tokenizer_encode(&tok, text, tokens, 257);
+        check(n >= 10 && n <= 256, "Provide 10 to 256 tokens");
+        auto e = load_engine("models", argc > 2 ? argv[2] : "src/kernels.metal", 256, staged);
+        check(e != nullptr, "Engine initialization failed");
+        profile(e, tokens, n);
+        q4_engine_destroy(e);
+        q4_tokenizer_free(&tok);
+    }
+}

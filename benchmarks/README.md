@@ -30,3 +30,22 @@ incomplete. The guard reacts to system signals and cannot prevent a brief
 pressure spike or guarantee that other applications remain responsive.
 The full model still needs around 10.7 GiB of Metal buffers. Avoid full runs
 while other applications are using most of the unified memory.
+
+## Layer-by-layer target verification
+
+`make bench-layers` runs all 40 layers with a shared 288 MiB weight buffer.
+Each layer reads its large tensors once, prefills a common prefix, then
+verifies the same continuation at five batch sizes. The last eight input
+tokens are the continuation. It checks the greedy token IDs at all shared
+positions against the eight-token pass. To supply your own text (10–256
+tokens) and optionally an alternate shader file, run
+
+```sh
+./build/bench_guard ./build/bench_layers "A CPU and GPU can share memory. This makes it possible to" src/kernels.metal
+```
+
+The test reads about 10 GB from disk in a single sweep. It uses the same
+target kernels as the resident engine but omits drafting and state commits.
+GPU timings exclude disk reads and include separate submissions per layer.
+Use them to diagnose kernel costs only. The 0.68 GiB of Metal allocations
+observed in this test applies only to the profiler.

@@ -53,3 +53,10 @@ bench-verify: build/bench_verify build/bench_guard
 
 build/bench_guard: benchmarks/guard.mm | build
 	$(CXX) $(OBJCXX) $< -framework Foundation -o $@
+
+.PHONY: bench-layers
+build/bench_layers: benchmarks/layers.mm src/engine.mm src/engine.h src/m5_format.h build/engram.o build/tokenizer.o | build
+	$(CXX) $(OBJCXX) $< build/engram.o build/tokenizer.o $(FRAMEWORKS) -o $@
+
+bench-layers: build/bench_layers build/bench_guard
+	./build/bench_guard ./build/bench_layers

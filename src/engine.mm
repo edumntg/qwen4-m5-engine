@@ -609,10 +609,13 @@ static void bind_mtp_tensor(q4_engine_t *e, const char *name, const TensorRef &r
     }
 }
 
-q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path, int max_ctx) {
+// The layer profiler streams large weights from disk into a shared arena.
+// Only this private loader can construct an engine with staged weights.
+static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_path, int max_ctx,
+                                bool (*stage)(const m5_tensor_entry_t &)) {
     @autoreleasepool {
         q4_engine_t *e = new q4_engine{};
-        e->core_fd = -1;
+        e->core_fd = e->mtp_fd = -1;
         e->max_ctx = (max_ctx > 0) ? max_ctx : 4096;
 
         e->dev = MTLCreateSystemDefaultDevice();
@@ -772,14 +775,25 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
         }
         const m5_tensor_entry_t *entries = (const m5_tensor_entry_t *)((const uint8_t *)e->core_mmap + sizeof(*hdr));
 
+        if (stage && fcntl(e->core_fd, F_NOCACHE, 1) != 0) {
+            perror("F_NOCACHE");
+            q4_engine_destroy(e);
+            return nullptr;
+        }
+
         // Create zero-copy MTLBuffer chunks (each <= 1.5 GB, aligned to 16 KB Apple Silicon page)
         const uint64_t MAX_CHUNK = 1536ULL * 1024ULL * 1024ULL;
         uint32_t i = 0;
         while (i < hdr->n_tensors) {
+            if (stage && stage(entries[i])) {
+                ++i;
+                continue;
+            }
             uint64_t chunk_start = entries[i].offset;
             uint32_t j = i;
             uint64_t chunk_end = chunk_start;
             while (j < hdr->n_tensors) {
+                if (stage && stage(entries[j])) break;
                 uint64_t t_end = (entries[j].offset + entries[j].nbytes + 16383ULL) & ~16383ULL;
                 if (j > i && (t_end - chunk_start) > MAX_CHUNK) break;
                 chunk_end = t_end;
@@ -936,7 +950,7 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
         e->mtp_draft_vocab = 65536u;
         char p_mtp[1024];
         snprintf(p_mtp, sizeof(p_mtp), "%s/qwen4_mtp.m5bin", model_dir);
-        e->mtp_fd = open(p_mtp, O_RDONLY);
+        e->mtp_fd = stage ? -1 : open(p_mtp, O_RDONLY);
         if (e->mtp_fd >= 0) {
             struct stat mst; fstat(e->mtp_fd, &mst);
             e->mtp_size = (size_t)mst.st_size;
@@ -984,13 +998,17 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
             }
         }
 
-        printf("[engine] Loaded %u GPU tensors across %lu zero-copy chunks (%.2f GB) | Engram: %.2f GB NVMe F_NOCACHE | MTP: %s\n",
+        if (!stage) printf("[engine] Loaded %u GPU tensors across %lu zero-copy chunks (%.2f GB) | Engram: %.2f GB NVMe F_NOCACHE | MTP: %s\n",
                hdr->n_tensors, (unsigned long)[e->weight_chunks count],
                (double)e->core_size / 1e9,
                (double)(e->engram.engram_hdr.n_rows * e->engram.engram_hdr.row_bytes) / 1e9,
                e->has_mtp ? "Qwen4 blk.40 READY" : "off");
         return e;
     }
+}
+
+q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path, int max_ctx) {
+    return load_engine(model_dir, metal_src_path, max_ctx, nullptr);
 }
 
 void q4_engine_destroy(q4_engine_t *e) {
