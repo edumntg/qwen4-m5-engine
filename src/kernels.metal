@@ -3900,19 +3900,32 @@ kernel void moe_router_select_verify(
     probs[tid] = ex * inv_s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid == 0) {
+    // One SIMD group selects eight winners. Each lane owns eight experts.
+    // Reduce ties by expert ID to preserve the serial scan's first match.
+    if (simd_id == 0) {
+        float local_p[8];
+        for (uint i = 0; i < 8; ++i) local_p[i] = probs[32 * i + simd_lane];
         float sel_sum = 0.0f;
+        float weight = 0.0f;
         for (uint k = 0; k < Q4_TOP_K; ++k) {
-            float best_p = -1.0f; uint best_e = 0;
-            for (uint e = 0; e < 256; ++e) { if (probs[e] > best_p) { best_p = probs[e]; best_e = e; } }
-            top_ids[b * 8 + k] = best_e;
-            top_w[b * 9 + k]   = best_p;
-            sel_sum += best_p;
-            probs[best_e] = -2.0f;
+            float best = -1.0f;
+            uint index = 0;
+            for (uint i = 0; i < 8; ++i) {
+                if (local_p[i] > best) { best = local_p[i]; index = i; }
+            }
+            float winner = simd_max(best);
+            uint id = simd_min(best == winner ? 32 * index + simd_lane : 256u);
+            if (simd_lane == k) {
+                top_ids[b * 8 + k] = id;
+                weight = winner;
+            }
+            sel_sum += winner;
+            if (simd_lane == (id & 31u)) local_p[index] = -2.0f;
         }
-        float inv_sel = 1.0f / max(sel_sum, 1e-12f);
-        for (uint k = 0; k < Q4_TOP_K; ++k) top_w[b * 9 + k] *= inv_sel;
-        top_w[b * 9 + 8] = fast_sigmoid(logits_in[base + Q4_NUM_EXPERTS]);
+        if (simd_lane < Q4_TOP_K)
+            top_w[b * 9 + simd_lane] = weight * (1.0f / max(sel_sum, 1e-12f));
+        if (simd_lane == 0)
+            top_w[b * 9 + 8] = fast_sigmoid(logits_in[base + Q4_NUM_EXPERTS]);
     }
 }
 
@@ -4098,15 +4111,20 @@ kernel void moe_build_buckets_compact(
     }
     exp_counts[e] = cnt;
 
-    threadgroup uint tg_has[256];
-    tg_has[e] = (cnt > 0) ? 1u : 0u;
+    // Compact in ascending expert order with a two-level prefix sum.
+    threadgroup uint counts[8];
+    uint active = uint(cnt != 0);
+    uint rank = simd_prefix_exclusive_sum(active);
+    uint count = simd_sum(active);
+    if ((e & 31u) == 0) counts[e >> 5] = count;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    uint n_act = 0;
+    for (uint i = 0; i < 8; ++i) {
+        if (i < (e >> 5)) rank += counts[i];
+        n_act += counts[i];
+    }
+    if (active) active_exps[rank] = e;
     if (e == 0) {
-        uint n_act = 0;
-        for (uint i = 0; i < 256; ++i) {
-            if (tg_has[i]) active_exps[n_act++] = i;
-        }
         ind_args[0] = Q4_MOE_INTER / 4; // 128 (1 row/simdgroup -> high occupancy + register-pinned Q2!)
         ind_args[1] = n_act;
         ind_args[2] = 1;

@@ -317,7 +317,7 @@ int q4_server_run(q4_engine_t *eng,
     printf("\n========================================================================\n");
     printf("  Qwen4-35B-A3B (+ 20B Engram) — Bare-Metal M5 Chat UI\n");
     printf("  Open:  http://127.0.0.1:%d\n", port);
-    printf("  Mem:   Metal GPU %.2f GB | Host RSS %.2f GB | Engram 0 MB RAM\n", gpu_gb, rss_gb);
+    printf("  Mem:   Metal GPU %.2f GB | Host RSS %.2f GB | Engram streamed\n", gpu_gb, rss_gb);
     printf("  Press Ctrl+C to stop.\n");
     printf("========================================================================\n\n");
     fflush(stdout);
@@ -566,7 +566,7 @@ int q4_server_run(q4_engine_t *eng,
                 int rem = gp.max_new_tokens - n_gen;
                 int kd = (5 < rem) ? 5 : rem;
                 int32_t emitted[Q4_SPEC_MAX_B];
-                int n_emit = q4_engine_spec_step(eng, history.data(), cur_pos, &gp, &rng, kd, 2, emitted, &sstats);
+                int n_emit = q4_engine_spec_step_limited(eng, history.data(), cur_pos, &gp, &rng, kd, 2, rem, emitted, &sstats);
                 int prev_pos = cur_pos;
                 cur_pos += n_emit;
                 for (int j = 0; j < n_emit && n_gen < gp.max_new_tokens; ++j) {

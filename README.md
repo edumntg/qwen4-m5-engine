@@ -30,6 +30,44 @@ No `llama.cpp`, no `MLX`, no `Core ML`, no `PyTorch` at runtime — just bare-me
 | **4. Code Refactoring (Grounded, 160 tok)** | 52.79 tok/s | **101.45 tok/s** | **1.92×** | 4.68 |
 | **5. Verbatim JSON Edit (Grounded, 160 tok)** | 52.65 tok/s | **85.58 tok/s** | **1.63×** | 3.72 |
 
+## Verified prompt copying on M5
+
+Use `--spec copy` for long passages that should stay close to the input. The default
+`hybrid` mode remains suitable for chat and short edits. Both modes use the same
+target weights and vocabulary. The copy mode can stream in larger bursts.
+
+```sh
+./build/qwen4_m5 --spec copy -t 0 -n 512 -p "$(cat request.txt)"
+./build/qwen4_m5 --serve --spec copy --port 8080
+python3 benchmarks/compare_copy.py --repeats 3
+python3 benchmarks/compare_copy.py --edit
+./build/qwen4_m5 --bench-suite --bench-ids --spec copy -t 0
+```
+
+After 24 matching tokens in the current prompt, the engine can verify 32–128
+inputs in one batched NAX pass. It checks each draft against the target, stops
+at the first mismatch and commits only the retained recurrent state. Short
+matches use the existing hybrid path. The optional input cache holds up to
+2,048 tokens of embeddings and Engram vectors (32 MiB). Large verification
+buffers grow on first use and increase measured Metal allocation from 10.72
+to 11.04 GB. They remain allocated until the engine is destroyed.
+
+The comparison script alternates execution order and checks greedy output
+bytes. Rates exclude prefill and the first token. The copy workload requests
+512 tokens from 55 numbered records. The edit workload requests 256 tokens
+with one replacement in record 10, exercising partial acceptance.
+
+| Decode workload | Hybrid tok/s | Copy tok/s | Speedup |
+|---|---:|---:|---:|
+| Verbatim records, median of three paired runs | 131.79 | 271.66 | 2.06× |
+| One edit, one paired run | 132.34 | 190.62 | 1.44× |
+
+The five original suite cases produced the same 704 greedy token IDs as
+revision `3ce6fbe` in one local run. Open-ended writing measured 61.77 tok/s
+versus 62.37 tok/s before the change. Large batches use different floating-point
+reductions, so token equality on these inputs does not guarantee parity on
+every prompt.
+
 ## Architecture & M5-Specific Design
 
 1. **Lossless Hybrid Speculative Decoding (`blk.40` MTP + 16-Gram Lookup + Zero-SRAM Verify)**
@@ -74,7 +112,7 @@ qwen4-m5-engine/
 │   ├── pack_m5.c        # Multi-threaded C converter: GGUF -> M5-native core, Engram & MTP binaries
 │   └── gen_chart.py     # Generates docs/perf_progress.svg from benchmarks/history.json
 └── tests/
-    └── test_kernels.mm  # 14 numerical verification tests of every Metal 4 kernel on M5 GPU
+    └── test_kernels.mm  # 15 numerical tests of Metal kernels on M5
 ```
 
 ## Build & Run
@@ -82,7 +120,7 @@ qwen4-m5-engine/
 Only macOS 26 Command Line Tools (`clang` / `clang++`) are required — Metal 4 shaders compile at runtime via macOS's built-in Metal compiler (no full Xcode installation needed).
 
 ```bash
-# 1. Build packer, engine, and run all 14 Metal 4 GPU kernel unit tests
+# 1. Build packer, engine, and run all 15 Metal 4 GPU kernel unit tests
 make all test
 
 # 2. Download Qwen4-35B-A3B UD-Q4_K_S core + 20B IQ4_NL Engram GGUF shards into models/

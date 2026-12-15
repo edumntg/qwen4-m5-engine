@@ -10,6 +10,7 @@
 #include "engram.h"
 
 #include <stdio.h>
+#include <vector>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -340,6 +341,9 @@ struct q4_engine {
     id<MTLBuffer> buf_mtp_eh_f16;    // [64 * 4 * 4096] f16
     id<MTLBuffer> buf_mtp_h_batch;   // [64 * 8192] f32
     id<MTLBuffer> buf_mtp_emb_batch; // [64 * 2048] f32
+    bool copy_enabled;
+    int copy_start, copy_end;
+    std::vector<float> copy_inputs; // embeddings followed by Engram vectors
     int           mtp_pos_offset;    // 0: pair (tok[i+1], h[i]) at RoPE pos i; 1: at pos i+1
     int           mtp_use_q2_lm;     // 0: exact Q4_0 output.weight; 1: fast Q2_G128 output_q2.weight
     float         mtp_min_margin;    // <=0 disables adaptive early-stop
@@ -373,6 +377,22 @@ static id<MTLBuffer> alloc_shared(id<MTLDevice> dev, size_t bytes) {
     }
     memset(b.contents, 0, bytes);
     return b;
+}
+
+// Only long prompt copies need the larger recurrent rollback and logit buffers.
+static void resize_verify_buffers(q4_engine_t *e, size_t rows) {
+    for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
+        if (!q4_is_gdn_layer(il)) continue;
+        e->v_gdn_raw_qkv[il]   = alloc_shared(e->dev, rows * Q4_GDN_CONV_DIM * 4);
+        e->v_gdn_qkv_conv[il]  = alloc_shared(e->dev, rows * Q4_GDN_CONV_DIM * 4);
+        e->v_gdn_ba[il]        = alloc_shared(e->dev, rows * (Q4_GDN_V_HEADS * 2) * 4);
+    }
+    e->b_logits         = alloc_shared(e->dev, rows * Q4_VOCAB_SIZE * 4);
+    e->b_argmax_v1      = alloc_shared(e->dev, rows * 256 * 4);
+    e->b_argmax_v2      = alloc_shared(e->dev, rows * 256 * 4);
+    e->b_argmax_i1      = alloc_shared(e->dev, rows * 256 * 4);
+    e->b_argmax_out     = alloc_shared(e->dev, rows * 4);
+    e->b_argmax_margin  = alloc_shared(e->dev, rows * 4);
 }
 
 // Encode quantized GEMV: y[N] = scale * W[N, K] * x[K]
@@ -891,9 +911,6 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
                 e->gdn_ssm_states[il]  = alloc_shared(e->dev, Q4_GDN_V_HEADS * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * 4);
                 e->gdn_conv_alt[il]    = alloc_shared(e->dev, (Q4_GDN_CONV_KERNEL - 1) * Q4_GDN_CONV_DIM * 4);
                 e->gdn_ssm_alt[il]     = alloc_shared(e->dev, Q4_GDN_V_HEADS * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * 4);
-                e->v_gdn_raw_qkv[il]   = alloc_shared(e->dev, Q4_SPEC_MAX_B * Q4_GDN_CONV_DIM * 4);
-                e->v_gdn_qkv_conv[il]  = alloc_shared(e->dev, Q4_SPEC_MAX_B * Q4_GDN_CONV_DIM * 4);
-                e->v_gdn_ba[il]        = alloc_shared(e->dev, Q4_SPEC_MAX_B * (Q4_GDN_V_HEADS * 2) * 4);
             } else {
                 e->qsa_k_cache[il]    = alloc_shared(e->dev, (size_t)e->max_ctx * Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM * 2);
                 e->qsa_v_cache[il]    = alloc_shared(e->dev, (size_t)e->max_ctx * Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM * 2);
@@ -902,14 +919,9 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
             }
         }
         e->buf_ple_conv_alt = alloc_shared(e->dev, Q4_PLE_CONV_HIST * Q4_HC_DIM * 4);
-        e->b_logits         = alloc_shared(e->dev, (size_t)Q4_SPEC_MAX_B * Q4_VOCAB_SIZE * 4);
-        e->b_argmax_v1      = alloc_shared(e->dev, (size_t)Q4_SPEC_MAX_B * 256 * 4);
-        e->b_argmax_v2      = alloc_shared(e->dev, (size_t)Q4_SPEC_MAX_B * 256 * 4);
-        e->b_argmax_i1      = alloc_shared(e->dev, (size_t)Q4_SPEC_MAX_B * 256 * 4);
-        e->b_argmax_out     = alloc_shared(e->dev, (size_t)Q4_SPEC_MAX_B * 4);
-        e->b_argmax_margin  = alloc_shared(e->dev, (size_t)Q4_SPEC_MAX_B * 4);
-        e->v_xn_f32         = alloc_shared(e->dev, Q4_SPEC_MAX_B * Q4_HC_DIM * 4);
-        e->v_rtr_logits     = alloc_shared(e->dev, Q4_SPEC_MAX_B * (Q4_NUM_EXPERTS + 1) * 4);
+        resize_verify_buffers(e, Q4_SPEC_FAST_B);
+        e->v_xn_f32         = alloc_shared(e->dev, Q4_SPEC_FAST_B * Q4_HC_DIM * 4);
+        e->v_rtr_logits     = alloc_shared(e->dev, Q4_SPEC_FAST_B * (Q4_NUM_EXPERTS + 1) * 4);
         e->v_active_exps    = alloc_shared(e->dev, Q4_NUM_EXPERTS * 4);
         e->v_moe_ind_args   = alloc_shared(e->dev, 6 * 4);
         e->buf_mtp_h_last   = alloc_shared(e->dev, Q4_HC_DIM * 4);
@@ -997,6 +1009,8 @@ void q4_engine_destroy(q4_engine_t *e) {
 }
 
 void q4_engine_reset(q4_engine_t *e) {
+    e->copy_inputs.clear();
+    e->copy_end = 0;
     e->mtp_pend_cnt = 0;
     e->mtp_pend_start = 0;
     memset(e->buf_ple_conv_st.contents, 0, e->buf_ple_conv_st.length);
@@ -1874,6 +1888,10 @@ static inline void update_mtp_draft_vocab(q4_engine_t *e, const int32_t *tokens,
     e->mtp_draft_vocab = (hi * 10 > n) ? Q4_VOCAB_SIZE : 65536u;
 }
 
+void q4_engine_enable_copy(q4_engine_t *e) {
+    e->copy_enabled = true;
+}
+
 const float *q4_engine_prefill(q4_engine_t *e,
                                const int32_t *tokens, int n_tokens,
                                int start_pos, int32_t prev1, int32_t prev2) {
@@ -1884,6 +1902,11 @@ const float *q4_engine_prefill(q4_engine_t *e,
         e->mtp_pend_cnt = 0;
     }
     update_mtp_draft_vocab(e, tokens, n_tokens);
+    // Bound the input cache to 32 MiB for the current prefill only.
+    int cached = e->copy_enabled && n_tokens >= 32 ? (n_tokens < 2048 ? n_tokens : 2048) : 0;
+    e->copy_inputs.resize((size_t)cached * 2 * Q4_HIDDEN);
+    e->copy_start = start_pos;
+    e->copy_end = start_pos + n_tokens;
     if (n_tokens == 1) {
         return q4_engine_forward_token(e, tokens[0], prev1, prev2, start_pos, 1);
     }
@@ -1924,6 +1947,13 @@ const float *q4_engine_prefill(q4_engine_t *e,
 
             // Overlap parallel GCD NVMe Engram lookups with Layer 0 GPU execution!
             engram_lookup_batch(&e->engram, tokens + done, B, c_prev1, c_prev2, (float *)e->b_ple_emb.contents);
+
+            if (done < cached) {
+                size_t bytes = (size_t)(B < cached - done ? B : cached - done) * Q4_HIDDEN * sizeof(float);
+                float *dst = e->copy_inputs.data() + (size_t)done * Q4_HIDDEN;
+                memcpy(dst, e->b_emb.contents, bytes);
+                memcpy(dst + (size_t)cached * Q4_HIDDEN, e->b_ple_emb.contents, bytes);
+            }
 
             // 3. Layers 1..39 + final logits on last token in ONE GPU command buffer
             id<MTLCommandBuffer> cb1 = [e->queue commandBuffer];
@@ -2596,7 +2626,7 @@ static int verify_sample_token(const float *logits, int32_t draft_tok,
 // Zero-cost n-gram suffix lookup over prompt + generated history[0..pos]
 // Searches up to 16-gram suffixes for exact disambiguation on structured text/code/JSON,
 // and adapts draft cap to match length (n>=6 -> up to 11, n=4..5 -> up to 7, n=3 -> up to 4).
-static int draft_ngram_lookup(const int32_t *history, int pos, int min_n, int max_draft, int32_t *drafts, int *out_n = NULL) {
+static int draft_ngram_lookup(const int32_t *history, int pos, int min_n, int max_draft, int32_t *drafts, int *match_end = NULL) {
     if (pos < min_n || max_draft <= 0) return 0;
     int max_n = 16;
     if (max_n > pos) max_n = pos;
@@ -2613,7 +2643,7 @@ static int draft_ngram_lookup(const int32_t *history, int pos, int min_n, int ma
                 if (cap > max_draft) cap = max_draft;
                 int cnt = (avail > cap) ? cap : avail;
                 for (int j = 0; j < cnt; ++j) drafts[j] = history[i + 1 + j];
-                if (out_n) *out_n = n;
+                if (match_end) *match_end = i;
                 return cnt;
             }
         }
@@ -3033,25 +3063,25 @@ static void commit_verified_states(q4_engine_t *e, int n_keep, int B) {
     commit_verified_states_and_mtp(e, n_keep, B, 0, 0);
 }
 
-int q4_engine_spec_step(q4_engine_t *e,
+int q4_engine_spec_step(q4_engine_t *e, const int32_t *history, int pos,
+                        const q4_gen_params_t *params, uint64_t *rng_state,
+                        int max_draft, int mode, int32_t *out_tokens, q4_spec_stats_t *stats) {
+    return q4_engine_spec_step_limited(e, history, pos, params, rng_state, max_draft,
+                                       mode, Q4_SPEC_FAST_B, out_tokens, stats);
+}
+
+int q4_engine_spec_step_limited(q4_engine_t *e,
                         const int32_t *history, int pos,
                         const q4_gen_params_t *params, uint64_t *rng_state,
-                        int max_draft, int mode,
+                        int max_draft, int mode, int remaining,
                         int32_t *out_tokens, q4_spec_stats_t *stats) {
     @autoreleasepool {
+        if (remaining <= 0 || pos + 1 >= e->max_ctx) return 0;
+        if (max_draft >= remaining) max_draft = remaining - 1;
         if (max_draft > Q4_SPEC_MAX_DRAFT) max_draft = Q4_SPEC_MAX_DRAFT;
         if (pos + max_draft + 1 >= e->max_ctx) max_draft = e->max_ctx - pos - 2;
-        if (max_draft <= 0) {
-            int32_t p1 = (pos >= 1) ? history[pos - 1] : -1;
-            int32_t p2 = (pos >= 2) ? history[pos - 2] : -1;
-            const float *lg = q4_engine_forward_token(e, history[pos], p1, p2, pos, 1);
-            out_tokens[0] = (params->temperature <= 1e-5f || params->top_k == 1)
-                ? q4_engine_greedy_token(e) : q4_sample_token(lg, params, rng_state);
-            return 1;
-        }
-
-        int32_t drafts[Q4_SPEC_MAX_DRAFT];
-        int K = 0;
+        int32_t drafts[Q4_SPEC_MAX_B - 1];
+        int K = 0, match_end = -1;
         int used_mtp_d0 = 0;
         bool engram_preloaded = false;
         bool emb_preloaded = false;
@@ -3062,20 +3092,48 @@ int q4_engine_spec_step(q4_engine_t *e,
 
         // 1. Draft Phase
         double td0 = eng_now_ms();
-        if (mode == 0) {
+        if (max_draft > 0 && mode == 0) {
             // Pure zero-cost N-gram suffix lookup
             K = draft_ngram_lookup(history, pos, 2, max_draft, drafts);
             if (K > 0 && stats) stats->n_ngram_steps++;
-        } else if (mode == 2) {
+        } else if (max_draft > 0 && mode == 2) {
             // Hybrid: try exact (n>=4 -> up to 7 FREE draft tokens, stays in peak B=8 FastReg ceiling!)
             int ng_max = 7;
             if (ng_max > Q4_SPEC_MAX_DRAFT) ng_max = Q4_SPEC_MAX_DRAFT;
             if (pos + ng_max + 1 >= e->max_ctx) ng_max = e->max_ctx - pos - 2;
-            K = draft_ngram_lookup(history, pos, 4, ng_max, drafts);
+            if (ng_max >= remaining) ng_max = remaining - 1;
+            if (e->copy_enabled && remaining >= 32) {
+                // Restrict large batches to runs copied from the current prompt.
+                // Shorter matches are common around edits and code boilerplate.
+                constexpr int suffix = 24;
+                int end = e->copy_end < pos ? e->copy_end : pos;
+                for (int i = end - 32; i >= e->copy_start + suffix - 1; --i) {
+                    if (history[i] != history[pos] ||
+                        memcmp(history + i + 1 - suffix, history + pos + 1 - suffix,
+                               suffix * sizeof(int32_t)) != 0) continue;
+                    int limit = remaining < Q4_SPEC_MAX_B ? remaining : Q4_SPEC_MAX_B;
+                    if (limit > e->max_ctx - pos - 1) limit = e->max_ctx - pos - 1;
+                    if (limit > end - i) limit = end - i;
+                    if (limit >= 32) {
+                        K = limit - 1;
+                        match_end = i;
+                        memcpy(drafts, history + i + 1, K * sizeof(int32_t));
+                    }
+                    break;
+                }
+            }
+            if (!K) K = draft_ngram_lookup(history, pos, 4, ng_max, drafts, &match_end);
             if (K > 0 && stats) stats->n_ngram_steps++;
         }
 
-        if (K == 0 && mode >= 1 && e->has_mtp && pos >= 1) {
+        // Never commit a bonus token after an accepted end-of-turn marker.
+        for (int j = 0; j < K; ++j) {
+            if (drafts[j] == Q4_EOS_TOKEN_ID || drafts[j] == Q4_PAD_TOKEN_ID) {
+                K = j;
+                break;
+            }
+        }
+        if (max_draft > 0 && K == 0 && mode >= 1 && e->has_mtp && pos >= 1) {
             // Native Qwen4 MTP (blk.40) chained drafting OVERLAPPED with async NVMe Engram lookups!
             dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
             dispatch_group_t grp = dispatch_group_create();
@@ -3158,9 +3216,23 @@ int q4_engine_spec_step(q4_engine_t *e,
 
         // 2. Target Verification Phase: B = K + 1 tokens in ONE GPU pass!
         int B = K + 1;
+        if (B > Q4_SPEC_FAST_B && e->b_argmax_out.length < (size_t)B * 4)
+            resize_verify_buffers(e, Q4_SPEC_MAX_B);
         int32_t vtoks[Q4_SPEC_MAX_B];
         vtoks[0] = history[pos];
         for (int d = 0; d < K; ++d) vtoks[d + 1] = drafts[d];
+
+        // The suffix match covers both predecessors, so every (t,t-1,t-2)
+        // window has identical Engram rows, including the first input token.
+        int cached = (int)(e->copy_inputs.size() / (2 * Q4_HIDDEN));
+        int offset = match_end - e->copy_start;
+        if (!used_mtp_d0 && offset >= 2 && offset + B <= cached) {
+            const float *src = e->copy_inputs.data() + (size_t)offset * Q4_HIDDEN;
+            size_t bytes = (size_t)B * Q4_HIDDEN * sizeof(float);
+            memcpy(emb_base, src, bytes);
+            memcpy(ple_base, src + (size_t)cached * Q4_HIDDEN, bytes);
+            engram_preloaded = emb_preloaded = true;
+        }
 
         // On zero-cost N-gram steps, prefetch embeddings + NVMe Engram rows concurrently on GCD
         // so ALL 40 layers + LM Head run in ONE SINGLE Metal command buffer (zero inter-CB stall!).
@@ -3210,12 +3282,13 @@ int q4_engine_spec_step(q4_engine_t *e,
                 else break;
             }
         }
-        if (n_acc == K) {
+        if (n_acc == K && out_tokens[n_emit - 1] != Q4_EOS_TOKEN_ID &&
+            out_tokens[n_emit - 1] != Q4_PAD_TOKEN_ID) {
             // ALL K drafts accepted -> free bonus token from position K!
             int32_t bonus = greedy ? gids[K] : q4_sample_token(blog + (size_t)K * Q4_VOCAB_SIZE, params, rng_state);
             out_tokens[n_emit++] = bonus;
         }
-        int n_keep = n_acc + 1; // number of verified input tokens [0..n_acc] whose states we commit
+        int n_keep = n_emit; // leave the last emitted token for the next step
 
         // 4. Commit exact GDN/PLE states + LAZY-QUEUE accepted MTP KV pairs (0.000 ms GPU on full accept, ZERO disk reads!)
         double tc0 = eng_now_ms();
@@ -3224,6 +3297,13 @@ int q4_engine_spec_step(q4_engine_t *e,
         memcpy(e->buf_mtp_h_last.contents, res_hc_all + (size_t)(n_keep - 1) * Q4_HC_DIM, Q4_HC_DIM * 4);
 
         if (e->has_mtp && mode >= 1 && pos >= 1) {
+            // A queue flush reuses b_res_hc for up to 64 MTP projections.
+            // Preserve any verified rows that still need to be queued.
+            std::vector<float> snapshot;
+            if (e->mtp_pend_cnt + n_keep - used_mtp_d0 > 64 && n_keep > 1) {
+                snapshot.assign(res_hc_all, res_hc_all + (size_t)(n_keep - 1) * Q4_HC_DIM);
+                res_hc_all = snapshot.data();
+            }
             if (!used_mtp_d0) {
                 queue_mtp_kv_pair(e, emb_all, prev_h_last, (uint32_t)(pos - 1 + e->mtp_pos_offset));
             }

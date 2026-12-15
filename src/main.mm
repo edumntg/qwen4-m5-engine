@@ -30,14 +30,16 @@ static void print_usage(const char *prog) {
         "  --ctx <int>  Max QSA KV context length (default: 4096)\n"
         "  --raw        Do not wrap prompt in Qwen4 chat template\n"
         "  --no-think   Append empty <think></think> block for fast direct answers\n"
-        "  --bench      Run a warm 128-token prefill + 64-token decode benchmark\n"
+        "  --bench      Benchmark warm prefill and decode (-n controls length)\n"
+        "  --bench-suite Run five warm workloads (-t 0 for greedy)\n"
+        "  --bench-ids  Print generated token IDs after each suite workload\n"
         "  --profile    Run detailed per-component GPU stage profiler\n"
         "  --profile-spec Profile small-batch verify (B=2..12) & native Qwen4 MTP latency\n"
-        "  --spec <m>   Speculative decoding mode: off, ngram (0), mtp (1), hybrid (2, default)\n"
+        "  --spec <m>   Speculative decoding mode: off, ngram (0), mtp (1), hybrid (2, default), copy (3)\n"
         "  --draft <k>  Max speculative draft tokens per step (default: 5, max: 11)\n"
         "  --mtp-q2     Use fast Q2_G128 draft LM head for 2x faster MTP drafting (lossless)\n"
         "  --mtp-pos-off <0|1> MTP RoPE position offset (default: 0)\n"
-        "  --mtp-margin <f>    Adaptive MTP confidence early-stop margin (default: 0 = off)\n"
+        "  --mtp-margin <f>    Adaptive MTP confidence early-stop margin (default: 1.4, 0 = off)\n"
         "  --serve      Launch lightweight local Chat Web-App (streaming SSE + tok/s)\n"
         "  --port <n>   HTTP port for --serve (default: 8080)\n"
         "  --web <path> Path to web UI HTML file (default: web/index.html)\n",
@@ -52,7 +54,7 @@ int main(int argc, char **argv) {
     int raw_mode = 0;
     int no_think = 1;
     int bench_mode = 0;
-    int bench_suite = 0;
+    int bench_suite = 0, bench_ids = 0;
     int profile_mode = 0;
     int profile_spec = 0;
     int serve_mode = 0;
@@ -86,6 +88,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--think") == 0) no_think = 0;
         else if (strcmp(argv[i], "--no-think") == 0) no_think = 1;
         else if (strcmp(argv[i], "--bench") == 0) bench_mode = 1;
+        else if (strcmp(argv[i], "--bench-ids") == 0) bench_ids = 1;
         else if (strcmp(argv[i], "--bench-suite") == 0) bench_suite = 1;
         else if (strcmp(argv[i], "--profile") == 0) profile_mode = 1;
         else if (strcmp(argv[i], "--profile-spec") == 0) profile_spec = 1;
@@ -95,6 +98,7 @@ int main(int argc, char **argv) {
             if (strcmp(m, "off") == 0 || strcmp(m, "-1") == 0) spec_mode = -1;
             else if (strcmp(m, "ngram") == 0 || strcmp(m, "0") == 0) spec_mode = 0;
             else if (strcmp(m, "mtp") == 0 || strcmp(m, "1") == 0) spec_mode = 1;
+            else if (strcmp(m, "copy") == 0 || strcmp(m, "3") == 0) spec_mode = 3;
             else spec_mode = 2;
         }
         else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) max_draft = atoi(argv[++i]);
@@ -119,6 +123,12 @@ int main(int argc, char **argv) {
     if (!eng) return 1;
     q4_engine_set_mtp_config(eng, mtp_pos_off, mtp_q2_lm, mtp_margin);
     if (mtp_vocab >= 0) q4_engine_set_mtp_vocab(eng, (uint32_t)mtp_vocab);
+
+    if (spec_mode == 3) {
+        q4_engine_enable_copy(eng);
+        fprintf(stderr, "[engine] Extended prompt copy enabled (hybrid, up to %d inputs)\n", Q4_SPEC_MAX_B);
+        spec_mode = 2;
+    }
 
     if (profile_spec) {
         q4_engine_profile_spec(eng);
@@ -234,7 +244,7 @@ int main(int argc, char **argv) {
                         int rem = cases[ci].n_tok - ng;
                         int kd = (max_draft < rem) ? max_draft : rem;
                         int32_t emitted[Q4_SPEC_MAX_B];
-                        int n_emit = q4_engine_spec_step(eng, btoks, pos, &gp, &rng, kd, spec_mode, emitted, &sstats);
+                        int n_emit = q4_engine_spec_step_limited(eng, btoks, pos, &gp, &rng, kd, spec_mode, rem, emitted, &sstats);
                         pos += n_emit;
                         int hit_eos = 0;
                         for (int j = 0; j < n_emit && ng < cases[ci].n_tok; ++j) {
@@ -265,6 +275,10 @@ int main(int argc, char **argv) {
                        sstats.n_proposed > 0 ? 100.0 * sstats.n_accepted / sstats.n_proposed : 0.0,
                        sstats.n_ngram_steps, sstats.n_mtp_drafts,
                        sstats.draft_ms, sstats.verify_ms, sstats.commit_ms);
+            }
+            if (bench_ids) {
+                printf("\n[ids %d]", ci + 1);
+                for (int j = 0; j < ng; ++j) printf(" %d", btoks[np + j]);
             }
             printf("\n");
         }
@@ -328,7 +342,7 @@ int main(int argc, char **argv) {
                     int rem = gp.max_new_tokens - ng;
                     int kd = (max_draft < rem) ? max_draft : rem;
                     int32_t emitted[Q4_SPEC_MAX_B];
-                    int n_emit = q4_engine_spec_step(eng, btoks, pos, &gp, &rng, kd, spec_mode, emitted, &sstats);
+                    int n_emit = q4_engine_spec_step_limited(eng, btoks, pos, &gp, &rng, kd, spec_mode, rem, emitted, &sstats);
                     pos += n_emit;
                     int hit_eos = 0;
                     for (int j = 0; j < n_emit && ng < gp.max_new_tokens; ++j) {
@@ -373,7 +387,7 @@ int main(int argc, char **argv) {
                    sstats.draft_ms, sstats.verify_ms, sstats.commit_ms,
                    sstats.n_ngram_steps, sstats.n_mtp_drafts);
         }
-        printf("[bench] Engram: %llu NVMe reads in %.1f ms (0 MB RAM)\n", (unsigned long long)eng_reads, eng_ms);
+        printf("[bench] Engram: %llu NVMe reads in %.1f ms (streamed table)\n", (unsigned long long)eng_reads, eng_ms);
         printf("[bench] Memory: RSS %.2f GB | Metal GPU %.2f GB\n", rss_gb, gpu_gb);
         free(btoks);
         q4_engine_destroy(eng);
@@ -435,7 +449,7 @@ int main(int argc, char **argv) {
                 int rem = gp.max_new_tokens - n_gen;
                 int kd = (max_draft < rem) ? max_draft : rem;
                 int32_t emitted[Q4_SPEC_MAX_B];
-                int n_emit = q4_engine_spec_step(eng, tokens, pos, &gp, &rng, kd, spec_mode, emitted, &sstats);
+                int n_emit = q4_engine_spec_step_limited(eng, tokens, pos, &gp, &rng, kd, spec_mode, rem, emitted, &sstats);
                 pos += n_emit;
                 int hit_eos = 0;
                 for (int j = 0; j < n_emit && n_gen < gp.max_new_tokens; ++j) {
@@ -486,7 +500,7 @@ int main(int argc, char **argv) {
                (double)sstats.n_emitted / (double)sstats.n_steps,
                sstats.draft_ms, sstats.verify_ms, sstats.commit_ms);
     }
-    printf("[perf] Engram:  %llu NVMe reads in %.1f ms (%.2f ms/tok overlapped, 0 MB RAM)\n",
+    printf("[perf] Engram:  %llu NVMe reads in %.1f ms (%.2f ms/tok overlapped, streamed table)\n",
            (unsigned long long)engram_reads, engram_ms,
            engram_ms / (double)(n_prompt + n_gen));
     printf("[mem]  Process RSS: %.2f GB | Metal GPU Allocated: %.2f GB\n", rss_gb, gpu_gb);

@@ -63,7 +63,8 @@ void q4_engine_profile(q4_engine_t *eng);
 // ============================================================================
 // Lossless Speculative Decoding (Small-Batch M5 NAX Verify + Native Qwen4 MTP + N-gram)
 // ============================================================================
-#define Q4_SPEC_MAX_B     12
+#define Q4_SPEC_MAX_B     128
+#define Q4_SPEC_FAST_B    12
 #define Q4_SPEC_MAX_DRAFT 11
 
 typedef struct {
@@ -86,15 +87,27 @@ int q4_engine_has_mtp(q4_engine_t *eng);
 void q4_engine_set_mtp_config(q4_engine_t *eng, int pos_offset, int use_q2_lm, float min_margin);
 void q4_engine_set_mtp_vocab(q4_engine_t *eng, uint32_t draft_vocab);
 
+// Enable long verified prompt copies in hybrid mode before prefill.
+void q4_engine_enable_copy(q4_engine_t *eng);
+
 // Run ONE lossless speculative step starting at sequence position `pos`.
 // `history[0..pos]` holds all sequence tokens up to and including the newly accepted token
 // `history[pos]` that has NOT yet been fed through the target model.
 // `mode`: 0 = n-gram lookup only, 1 = native Qwen4 MTP only, 2 = hybrid (n-gram + MTP).
+// The original entry point returns at most Q4_SPEC_FAST_B tokens.
 // Writes `n_emit` (>= 1) newly generated tokens to `out_tokens[0..n_emit-1]` and returns `n_emit`.
 int q4_engine_spec_step(q4_engine_t *eng,
                         const int32_t *history, int pos,
                         const q4_gen_params_t *params, uint64_t *rng_state,
                         int max_draft, int mode,
+                        int32_t *out_tokens, q4_spec_stats_t *stats);
+
+// remaining includes the bonus token. Provide Q4_SPEC_MAX_B output slots.
+// Returns zero if there is no room left in the context or generation budget.
+int q4_engine_spec_step_limited(q4_engine_t *eng,
+                        const int32_t *history, int pos,
+                        const q4_gen_params_t *params, uint64_t *rng_state,
+                        int max_draft, int mode, int remaining,
                         int32_t *out_tokens, q4_spec_stats_t *stats);
 
 // Profile small-batch (B = 1, 4, 6, 8) verify latency & MTP 1-step draft latency

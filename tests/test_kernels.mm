@@ -1061,6 +1061,41 @@ int main() {
             if (d_untouched != 0.0f || d_full >= 1e-4f || d_partial >= 1e-4f) return 1;
         }
 
+        // Cross-lane and same-lane ties must choose the lowest expert ID.
+        {
+            const uint32_t expected[2][8] = {
+                {0, 1, 2, 3, 4, 5, 6, 7},
+                {31, 32, 63, 95, 127, 159, 191, 255}
+            };
+            float logits[2][257] = {};
+            for (uint32_t k = 0; k < 8; ++k) logits[1][expected[1][k]] = 3.0f;
+            logits[1][256] = -1.0f;
+            id<MTLBuffer> input = [dev newBufferWithBytes:logits length:sizeof(logits) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> ids = [dev newBufferWithLength:sizeof(expected) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> weights = [dev newBufferWithLength:18 * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLComputePipelineState> router = [dev newComputePipelineStateWithFunction:
+                [lib newFunctionWithName:@"moe_router_select_verify"] error:&err];
+            if (!router) return 1;
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:router];
+            [enc setBuffer:input offset:0 atIndex:0];
+            [enc setBuffer:ids offset:0 atIndex:1];
+            [enc setBuffer:weights offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            bool ok = !cb.error && memcmp(ids.contents, expected, sizeof(expected)) == 0;
+            const float *w = (const float *)weights.contents;
+            for (int b = 0; b < 2; ++b) {
+                for (int k = 0; k < 8; ++k) ok &= fabsf(w[9*b+k] - 0.125f) < 1e-6f;
+                ok &= fabsf(w[9*b+8] - ref_sigmoid(logits[b][256])) < 1e-6f;
+            }
+            printf("[%s] moe_router_select_verify (stable ties and normalized weights)\n", ok ? "PASS" : "FAIL");
+            if (!ok) return 1;
+        }
+
         printf("\nALL M5 METAL 4 KERNEL TESTS PASSED!\n");
     }
     return 0;
