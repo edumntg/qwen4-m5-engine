@@ -308,6 +308,9 @@ struct q4_engine {
     id<MTLBuffer> gdn_conv_alt[Q4_NUM_LAYERS];
     id<MTLBuffer> gdn_ssm_alt[Q4_NUM_LAYERS];
     id<MTLBuffer> v_gdn_raw_qkv[Q4_NUM_LAYERS];
+    // Conv inputs cover the latest partial batch. Delta inputs can span
+    // several accepted prefixes until the next full state swap or flush.
+    uint32_t pending_conv = 0, pending_delta = 0;
     id<MTLBuffer> v_gdn_qkv_conv[Q4_NUM_LAYERS];
     id<MTLBuffer> v_gdn_ba[Q4_NUM_LAYERS];
     id<MTLBuffer> b_logits;          // [Q4_SPEC_MAX_B, Q4_VOCAB_SIZE] f32
@@ -383,10 +386,19 @@ static id<MTLBuffer> alloc_shared(id<MTLDevice> dev, size_t bytes) {
     return b;
 }
 
+static void flush_recurrent(q4_engine_t *e);
+
 // Only long prompt copies need the larger recurrent rollback and logit buffers.
-static void resize_verify_buffers(q4_engine_t *e, size_t rows) {
+static void resize_verify_buffers(q4_engine_t *e, size_t rows, bool staged = false) {
+    flush_recurrent(e);
     for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
         if (!q4_is_gdn_layer(il)) continue;
+        if (staged && il) {
+            e->v_gdn_raw_qkv[il] = e->v_gdn_raw_qkv[0];
+            e->v_gdn_qkv_conv[il] = e->v_gdn_qkv_conv[0];
+            e->v_gdn_ba[il] = e->v_gdn_ba[0];
+            continue;
+        }
         e->v_gdn_raw_qkv[il]   = alloc_shared(e->dev, rows * Q4_GDN_CONV_DIM * 4);
         e->v_gdn_qkv_conv[il]  = alloc_shared(e->dev, rows * Q4_GDN_CONV_DIM * 4);
         e->v_gdn_ba[il]        = alloc_shared(e->dev, rows * (Q4_GDN_V_HEADS * 2) * 4);
@@ -890,7 +902,7 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         }
 
         // Batched prefill arena (max B = 256 tokens -> 2x weight reuse, single-pass up to 256-tok prompts!)
-        const size_t MAX_B = 256;
+        const size_t MAX_B = stage && e->max_ctx < 256 ? e->max_ctx : 256;
         e->b_emb        = alloc_shared(e->dev, MAX_B * Q4_HIDDEN * 4);
         e->b_res_hc     = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 4);
         e->b_xn         = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 2);
@@ -921,14 +933,24 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         e->b_moe_inter    = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS_PER_TOK * Q4_MOE_INTER * 2);
         e->b_moe_slot_out = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS_PER_TOK * Q4_HIDDEN * 2);
         e->b_exp_counts   = alloc_shared(e->dev, Q4_NUM_EXPERTS * 4);
-        e->b_exp_toks     = alloc_shared(e->dev, Q4_NUM_EXPERTS * MAX_B * 4);
-        e->b_exp_slots    = alloc_shared(e->dev, Q4_NUM_EXPERTS * MAX_B * 4);
+        // Metal expert lists have fixed stride 256 even for a small profiler arena.
+        e->b_exp_toks     = alloc_shared(e->dev, Q4_NUM_EXPERTS * 256 * 4);
+        e->b_exp_slots    = alloc_shared(e->dev, Q4_NUM_EXPERTS * 256 * 4);
         e->b_sh_gate      = alloc_shared(e->dev, MAX_B * Q4_SHARED_INTER_SIZE * 4);
         e->b_sh_up        = alloc_shared(e->dev, MAX_B * Q4_SHARED_INTER_SIZE * 4);
         e->b_sh_out       = alloc_shared(e->dev, MAX_B * Q4_HIDDEN * 4);
 
         for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
             if (q4_is_gdn_layer(il)) {
+                // The staged profiler finishes every pass for one layer
+                // before resetting these buffers for the next layer.
+                if (stage && il) {
+                    e->gdn_conv_states[il] = e->gdn_conv_states[0];
+                    e->gdn_conv_alt[il] = e->gdn_conv_alt[0];
+                    e->gdn_ssm_states[il] = e->gdn_ssm_states[0];
+                    e->gdn_ssm_alt[il] = e->gdn_ssm_alt[0];
+                    continue;
+                }
                 e->gdn_conv_states[il] = alloc_shared(e->dev, (Q4_GDN_CONV_KERNEL - 1) * Q4_GDN_CONV_DIM * 4);
                 e->gdn_ssm_states[il]  = alloc_shared(e->dev, Q4_GDN_V_HEADS * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * 4);
                 e->gdn_conv_alt[il]    = alloc_shared(e->dev, (Q4_GDN_CONV_KERNEL - 1) * Q4_GDN_CONV_DIM * 4);
@@ -941,7 +963,7 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
             }
         }
         e->buf_ple_conv_alt = alloc_shared(e->dev, Q4_PLE_CONV_HIST * Q4_HC_DIM * 4);
-        resize_verify_buffers(e, Q4_SPEC_FAST_B);
+        resize_verify_buffers(e, Q4_SPEC_FAST_B, stage != nullptr);
         e->v_xn_f32         = alloc_shared(e->dev, Q4_SPEC_FAST_B * Q4_HC_DIM * 4);
         e->v_rtr_logits     = alloc_shared(e->dev, Q4_SPEC_FAST_B * (Q4_NUM_EXPERTS + 1) * 4);
         e->v_active_exps    = alloc_shared(e->dev, Q4_NUM_EXPERTS * 4);
@@ -1035,6 +1057,7 @@ void q4_engine_destroy(q4_engine_t *e) {
 }
 
 void q4_engine_reset(q4_engine_t *e) {
+    e->pending_conv = e->pending_delta = 0;
     e->copy_inputs.clear();
     e->copy_end = 0;
     e->mtp_pend_cnt = 0;
@@ -1271,6 +1294,7 @@ const float *q4_engine_forward_token(q4_engine_t *e,
             return NULL;
         }
 
+        flush_recurrent(e);
         // 1. Launch Layer-1 Engram NVMe prefetch asynchronously BEFORE Layer 0 starts!
         engram_prefetch_start(&e->engram, tok, prev1, prev2, (float *)e->buf_ple_emb.contents);
 
@@ -1738,11 +1762,11 @@ static void encode_hc_mix_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncode
 static inline void encode_gemv_q8_wk_h(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
                                        const TensorRef &W, id<MTLBuffer> X_f16, uint32_t in_stride,
                                        id<MTLBuffer> Y, uint32_t out_stride,
-                                       uint32_t B, uint32_t K, uint32_t N, float scale) {
+                                       uint32_t B, uint32_t K, uint32_t N, float scale, NSUInteger y_offset = 0) {
     [enc setComputePipelineState:e->pso_gemv_q8_wk_h[B]];
     [enc setBuffer:W.buf offset:W.offset atIndex:0];
     [enc setBuffer:X_f16 offset:0        atIndex:1];
-    [enc setBuffer:Y     offset:0        atIndex:2];
+    [enc setBuffer:Y     offset:y_offset        atIndex:2];
     [enc setBytes:&K          length:4 atIndex:3];
     [enc setBytes:&N          length:4 atIndex:4];
     [enc setBytes:&scale      length:4 atIndex:5];
@@ -1955,6 +1979,7 @@ void q4_engine_enable_copy(q4_engine_t *e) {
 const float *q4_engine_prefill(q4_engine_t *e,
                                const int32_t *tokens, int n_tokens,
                                int start_pos, int32_t prev1, int32_t prev2) {
+    flush_recurrent(e);
     if (n_tokens <= 0) return NULL;
     if (start_pos == 0) e->mtp_pend_cnt = 0;
     else if (e->mtp_pend_cnt > 0) {
@@ -2814,6 +2839,22 @@ static inline void encode_gemv_q4_wide_h(q4_engine_t *e, id<MTLComputeCommandEnc
     [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+static void encode_delta_verify(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, int il, uint32_t B) {
+    const LayerWeights &L = e->layers[il];
+    uint32_t write_out = 1u + e->pending_delta, total = B + e->pending_delta;
+    [enc setComputePipelineState:e->pso_gdn_delta_verify];
+    [enc setBuffer:e->v_gdn_qkv_conv[il]  offset:0 atIndex:0];
+    [enc setBuffer:e->v_gdn_ba[il]        offset:0 atIndex:1];
+    [enc setBuffer:L.ssm_dt.buf           offset:L.ssm_dt.offset   atIndex:2];
+    [enc setBuffer:L.ssm_a.buf            offset:L.ssm_a.offset    atIndex:3];
+    [enc setBuffer:e->gdn_ssm_states[il]  offset:0 atIndex:4];
+    [enc setBuffer:e->gdn_ssm_alt[il]     offset:0 atIndex:5];
+    [enc setBuffer:e->b_gdn_out           offset:0 atIndex:6];
+    [enc setBytes:&total     length:4 atIndex:7];
+    [enc setBytes:&write_out length:4 atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
 // Ultra-fast Zero-SRAM Register-Direct + Compacted Indirect MoE Layer Verify for B = 2..12!
 static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
                                      int il, uint32_t start_pos, uint32_t B,
@@ -2856,30 +2897,20 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
         encode_gemv_q4_wide_h(e, enc, L.attn_qkv_gate, e->b_f16_tmp, Q4_HIDDEN, e->b_qkvz, Q4_GDN_CONV_DIM + Q4_GDN_VAL_DIM,
                               B, Q4_HIDDEN, Q4_GDN_CONV_DIM + Q4_GDN_VAL_DIM, 1.0f);
         encode_gemv_q8_wk_h(e, enc, L.ssm_beta_alpha, e->b_f16_tmp, Q4_HIDDEN, e->v_gdn_ba[il], Q4_GDN_V_HEADS * 2,
-                            B, Q4_HIDDEN, Q4_GDN_V_HEADS * 2, 1.0f);
+                            B, Q4_HIDDEN, Q4_GDN_V_HEADS * 2, 1.0f,
+                            e->pending_delta * Q4_GDN_V_HEADS * 2 * sizeof(float));
 
         [enc setComputePipelineState:e->pso_gdn_conv_verify];
         [enc setBuffer:e->b_qkvz             offset:0 atIndex:0];
         [enc setBuffer:L.ssm_conv1d.buf      offset:L.ssm_conv1d.offset atIndex:1];
         [enc setBuffer:e->gdn_conv_states[il] offset:0 atIndex:2];
         [enc setBuffer:e->gdn_conv_alt[il]    offset:0 atIndex:3];
-        [enc setBuffer:e->v_gdn_qkv_conv[il] offset:0 atIndex:4];
+        [enc setBuffer:e->v_gdn_qkv_conv[il] offset:e->pending_delta * Q4_GDN_CONV_DIM * sizeof(float) atIndex:4];
         [enc setBuffer:e->v_gdn_raw_qkv[il]  offset:0 atIndex:5];
         [enc setBytes:&B length:4 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_CONV_DIM / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        uint32_t write_out = 1u;
-        [enc setComputePipelineState:e->pso_gdn_delta_verify];
-        [enc setBuffer:e->v_gdn_qkv_conv[il]  offset:0 atIndex:0];
-        [enc setBuffer:e->v_gdn_ba[il]        offset:0 atIndex:1];
-        [enc setBuffer:L.ssm_dt.buf           offset:L.ssm_dt.offset   atIndex:2];
-        [enc setBuffer:L.ssm_a.buf            offset:L.ssm_a.offset    atIndex:3];
-        [enc setBuffer:e->gdn_ssm_states[il]  offset:0 atIndex:4];
-        [enc setBuffer:e->gdn_ssm_alt[il]     offset:0 atIndex:5];
-        [enc setBuffer:e->b_gdn_out           offset:0 atIndex:6];
-        [enc setBytes:&B         length:4 atIndex:7];
-        [enc setBytes:&write_out length:4 atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        encode_delta_verify(e, enc, il, B);
 
         // Direct FP16 output in b_f16_tmp -> feeds L1-resident gemv_q4_wide_h for ssm_out!
         [enc setComputePipelineState:e->pso_gdn_rms_f16_b];
@@ -3010,6 +3041,61 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     }
 }
 
+// Consume saved inputs before verification overwrites them. For short
+// prefixes, fold the delta update into verification while S is in registers.
+static void encode_pending_recurrent(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, int next_B) {
+    if (e->pending_conv) {
+        uint32_t u_keep = e->pending_conv;
+        [enc setComputePipelineState:e->pso_ple_conv_commit];
+        [enc setBuffer:e->buf_ple_conv_st offset:0 atIndex:0];
+        [enc setBuffer:e->b_ple_normed    offset:0 atIndex:1];
+        [enc setBytes:&u_keep length:4 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_DIM / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
+            if (!q4_is_gdn_layer(il)) continue;
+
+            [enc setComputePipelineState:e->pso_gdn_conv_commit];
+            [enc setBuffer:e->gdn_conv_states[il] offset:0 atIndex:0];
+            [enc setBuffer:e->v_gdn_raw_qkv[il]   offset:0 atIndex:1];
+            [enc setBytes:&u_keep length:4 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_CONV_DIM / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        }
+        e->pending_conv = 0;
+    }
+    if (e->pending_delta && (!next_B || e->pending_delta > 4 ||
+                             e->pending_delta + next_B > Q4_SPEC_FAST_B)) {
+        uint32_t u_keep = e->pending_delta, write_out = 0;
+        e->pending_delta = 0;
+        for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
+            if (!q4_is_gdn_layer(il)) continue;
+            const LayerWeights &L = e->layers[il];
+            [enc setComputePipelineState:e->pso_gdn_delta_verify];
+            [enc setBuffer:e->v_gdn_qkv_conv[il]  offset:0 atIndex:0];
+            [enc setBuffer:e->v_gdn_ba[il]        offset:0 atIndex:1];
+            [enc setBuffer:L.ssm_dt.buf           offset:L.ssm_dt.offset atIndex:2];
+            [enc setBuffer:L.ssm_a.buf            offset:L.ssm_a.offset  atIndex:3];
+            [enc setBuffer:e->gdn_ssm_states[il]  offset:0 atIndex:4];
+            [enc setBuffer:e->gdn_ssm_states[il]  offset:0 atIndex:5];
+            [enc setBuffer:e->b_gdn_out           offset:0 atIndex:6];
+            [enc setBytes:&u_keep    length:4 atIndex:7];
+            [enc setBytes:&write_out length:4 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+    }
+}
+
+static void flush_recurrent(q4_engine_t *e) {
+    if (!e->pending_conv && !e->pending_delta) return;
+    id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_pending_recurrent(e, enc, 0);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+}
+
 // Run ONE non-destructive batched verification pass of B (2..Q4_SPEC_MAX_B) tokens!
 // When engram_preloaded == true, b_ple_emb is ALREADY filled (overlapped with MTP drafting!) ->
 // encodes ALL 40 layers + LM Head + Argmax into ONE SINGLE GPU command buffer (zero inter-CB stall!).
@@ -3022,6 +3108,7 @@ static void run_target_verify_batch(q4_engine_t *e, const int32_t *vtoks, int B,
     id<MTLCommandBuffer> cb = [e->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
+    encode_pending_recurrent(e, enc, fast_reg ? B : 0);
     [enc setComputePipelineState:e->pso_hc_init_b];
     [enc setBuffer:e->b_emb    offset:0 atIndex:0];
     [enc setBuffer:e->b_res_hc offset:0 atIndex:1];
@@ -3063,11 +3150,9 @@ static void run_target_verify_batch(q4_engine_t *e, const int32_t *vtoks, int B,
     [cb waitUntilCompleted];
 }
 
-// Commit exact GDN + PLE recurrent states (and optionally sync MTP KV in the SAME command buffer!).
-static void commit_verified_states_and_mtp(q4_engine_t *e, int n_keep, int B,
-                                           uint32_t mtp_sync_cnt, uint32_t mtp_sync_start) {
-    bool full_acc = (n_keep == B);
-    if (full_acc) {
+static void commit_verified_states(q4_engine_t *e, int n_keep, int B, bool defer = false) {
+    if (n_keep == B) {
+        e->pending_delta = 0;
         id<MTLBuffer> tmp = e->buf_ple_conv_st;
         e->buf_ple_conv_st  = e->buf_ple_conv_alt;
         e->buf_ple_conv_alt = tmp;
@@ -3077,56 +3162,11 @@ static void commit_verified_states_and_mtp(q4_engine_t *e, int n_keep, int B,
                 tmp = e->gdn_ssm_states[il];  e->gdn_ssm_states[il]  = e->gdn_ssm_alt[il];  e->gdn_ssm_alt[il]  = tmp;
             }
         }
-        if (mtp_sync_cnt == 0) return;
+        return;
     }
-
-    id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-    if (!full_acc) {
-        uint32_t u_keep = (uint32_t)n_keep;
-        uint32_t write_out = 0u;
-        [enc setComputePipelineState:e->pso_ple_conv_commit];
-        [enc setBuffer:e->buf_ple_conv_st offset:0 atIndex:0];
-        [enc setBuffer:e->b_ple_normed    offset:0 atIndex:1];
-        [enc setBytes:&u_keep length:4 atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_DIM / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
-            if (!q4_is_gdn_layer(il)) continue;
-            const LayerWeights &L = e->layers[il];
-
-            [enc setComputePipelineState:e->pso_gdn_conv_commit];
-            [enc setBuffer:e->gdn_conv_states[il] offset:0 atIndex:0];
-            [enc setBuffer:e->v_gdn_raw_qkv[il]   offset:0 atIndex:1];
-            [enc setBytes:&u_keep length:4 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_CONV_DIM / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            [enc setComputePipelineState:e->pso_gdn_delta_verify];
-            [enc setBuffer:e->v_gdn_qkv_conv[il]  offset:0 atIndex:0];
-            [enc setBuffer:e->v_gdn_ba[il]        offset:0 atIndex:1];
-            [enc setBuffer:L.ssm_dt.buf           offset:L.ssm_dt.offset atIndex:2];
-            [enc setBuffer:L.ssm_a.buf            offset:L.ssm_a.offset  atIndex:3];
-            [enc setBuffer:e->gdn_ssm_states[il]  offset:0 atIndex:4];
-            [enc setBuffer:e->gdn_ssm_states[il]  offset:0 atIndex:5];
-            [enc setBuffer:e->b_gdn_out           offset:0 atIndex:6];
-            [enc setBytes:&u_keep    length:4 atIndex:7];
-            [enc setBytes:&write_out length:4 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        }
-    }
-
-    if (mtp_sync_cnt > 0) {
-        encode_mtp_kv_batch(e, enc, mtp_sync_cnt, mtp_sync_start);
-    }
-
-    [enc endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-}
-
-static void commit_verified_states(q4_engine_t *e, int n_keep, int B) {
-    commit_verified_states_and_mtp(e, n_keep, B, 0, 0);
+    e->pending_conv = n_keep;
+    e->pending_delta += n_keep;
+    if (!defer) flush_recurrent(e);
 }
 
 int q4_engine_spec_step(q4_engine_t *e, const int32_t *history, int pos,
@@ -3380,7 +3420,9 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
                                   (uint32_t)(pos + j + e->mtp_pos_offset));
             }
         }
-        commit_verified_states(e, n_keep, B);
+        bool defer = mode >= 1 && e->has_mtp && remaining > n_emit + 1 &&
+                     out_tokens[n_emit - 1] != Q4_EOS_TOKEN_ID && out_tokens[n_emit - 1] != Q4_PAD_TOKEN_ID;
+        commit_verified_states(e, n_keep, B, defer);
         double tc1 = eng_now_ms();
 
         if (stats) {

@@ -47,5 +47,23 @@ tokens) and optionally an alternate shader file, run
 The test reads about 10 GB from disk in a single sweep. It uses the same
 target kernels as the resident engine but omits drafting and state commits.
 GPU timings exclude disk reads and include separate submissions per layer.
-Use them to diagnose kernel costs only. The 0.68 GiB of Metal allocations
-observed in this test applies only to the profiler.
+Use them to diagnose kernel costs only. The profiler shares recurrent
+storage across layers and checks each GDN layer twice on the same four-row
+input. The final state and residuals must match byte for byte when the
+preceding four updates are applied separately or during verification.
+These extra checks are excluded from the reported times.
+
+## Partial acceptance
+
+Run `make bench-recurrent` to measure a partial commit followed by four
+rows of delta updates on all 30 GDN layers. It alternates the two schedules
+over 16 timed pairs, after three warmups, and checks the final layer state.
+It uses synthetic rows and measures elapsed time including command submission
+and synchronization. It excludes projections, MoE, draft generation and
+sampling. The speed ratio applies only to this part of a rejected draft.
+
+Short prefixes stay in the existing verification buffers. The next fast
+verification can replay up to four accepted rows, subject to the 12-row
+capacity. Longer prefixes, switching to single-token decode or prefill, and
+growing the buffers all trigger a separate state update. Reset discards
+pending rows.

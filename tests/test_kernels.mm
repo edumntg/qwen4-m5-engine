@@ -1042,6 +1042,31 @@ int main() {
             float d_untouched = max_abs_diff((float *)bSin.contents, S_orig, 32*128*128);
             float d_full      = max_abs_diff((float *)bSou.contents, S_ref4, 32*128*128);
 
+            // A replayed prefix must update state but emit only the compact suffix.
+            float expected[B*4096];
+            memcpy(expected, bOut.contents, sizeof(expected));
+            memcpy(S_ref4, bSou.contents, bSou.length);
+            for (uint32_t skip = 1; skip < B; ++skip) {
+                uint32_t first = skip + 1;
+                memset(bOut.contents, 0, bOut.length);
+                memset(bSou.contents, 0, bSou.length);
+                cb = [q commandBuffer];
+                enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pV];
+                [enc setBuffer:bQKV offset:0 atIndex:0]; [enc setBuffer:bBA offset:0 atIndex:1];
+                [enc setBuffer:bDt offset:0 atIndex:2];  [enc setBuffer:bA offset:0 atIndex:3];
+                [enc setBuffer:bSin offset:0 atIndex:4]; [enc setBuffer:bSou offset:0 atIndex:5];
+                [enc setBuffer:bOut offset:0 atIndex:6]; [enc setBytes:&B length:4 atIndex:7]; [enc setBytes:&first length:4 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(32, 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                if (memcmp(bSin.contents, S_orig, bSin.length) ||
+                    memcmp(bSou.contents, S_ref4, bSou.length) ||
+                    memcmp(bOut.contents, expected + skip*4096, (B-skip)*4096*sizeof(float))) return 1;
+                for (uint32_t j = (B-skip)*4096; j < B*4096; ++j)
+                    if (((float *)bOut.contents)[j] != 0) return 1;
+            }
+            puts("[PASS] GDN prefix replay matches full state and suffix bit-for-bit");
+
             // Step 2: Partial-accept in-place rollback commit (n_keep = 2 on untouched S_in!)
             cb = [q commandBuffer];
             enc = [cb computeCommandEncoder];

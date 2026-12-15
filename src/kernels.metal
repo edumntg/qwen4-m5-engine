@@ -3186,6 +3186,7 @@ kernel void gdn_conv1d_commit(
 
 // Non-destructive Register-Pinned Gated DeltaNet Verify / Commit:
 // Reads S_in (untouched during verify!), writes post-B state to S_out.
+// Positive write_out is the one-based first row to emit after replaying a prefix.
 // When write_out == 0 (partial-accept commit), skips writing out_raw and updates S_in -> S_out in-place!
 kernel void gdn_delta_rule_verify(
     device const float *qkv_conv  [[buffer(0)]], // [B, 8192]
@@ -3233,7 +3234,7 @@ kernel void gdn_delta_rule_verify(
         float4 k4 = *(device const float4 *)(qkv_t + 2048 + hk * 128 + (lane << 2));
         float inv_k = rsqrt(simd_sum(dot(k4, k4)) + Q4_RMS_EPS);
         sk4[lane] = k4 * inv_k;
-        if (write_out != 0u) {
+        if (write_out && t + 1u >= write_out) {
             float4 q4 = *(device const float4 *)(qkv_t + hk * 128 + (lane << 2));
             float inv_q = rsqrt(simd_sum(dot(q4, q4)) + Q4_RMS_EPS) * rsqrt(128.0f);
             sq4[lane] = q4 * inv_q;
@@ -3256,13 +3257,13 @@ kernel void gdn_delta_rule_verify(
         s4 = fma(s4, decay, k4v * delta); s5 = fma(s5, decay, k5 * delta);
         s6 = fma(s6, decay, k6  * delta); s7 = fma(s7, decay, k7 * delta);
 
-        if (write_out != 0u) {
+        if (write_out && t + 1u >= write_out) {
             float o = (dot(s0, qp[0]) + dot(s1, qp[1])) + (dot(s2, qp[2]) + dot(s3, qp[3]))
                     + (dot(s4, qp[4]) + dot(s5, qp[5])) + (dot(s6, qp[6]) + dot(s7, qp[7]));
             o += simd_shuffle_xor(o, 16);
             o += simd_shuffle_xor(o, 8);
             if (qtr_k == 0) {
-                out_raw[t * Q4_GDN_VAL_DIM + hv * 128 + dv] = o;
+                out_raw[(t + 1u - write_out) * Q4_GDN_VAL_DIM + hv * 128 + dv] = o;
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);

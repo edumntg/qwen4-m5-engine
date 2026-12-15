@@ -60,3 +60,10 @@ build/bench_layers: benchmarks/layers.mm src/engine.mm src/engine.h src/m5_forma
 
 bench-layers: build/bench_layers build/bench_guard
 	./build/bench_guard ./build/bench_layers
+
+.PHONY: bench-recurrent
+build/bench_recurrent: benchmarks/recurrent.mm src/engine.mm src/engine.h src/m5_format.h build/engram.o build/tokenizer.o | build
+	$(CXX) $(OBJCXX) $< build/engram.o build/tokenizer.o $(FRAMEWORKS) -o $@
+
+bench-recurrent: build/bench_recurrent build/bench_guard
+	./build/bench_guard ./build/bench_recurrent

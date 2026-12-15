@@ -74,14 +74,29 @@ static void profile(q4_engine_t *e, const int32_t *tokens, int n) {
     engram_lookup_batch(&e->engram, tokens, n, -1, -1, ple.data());
     // Enough for the output head or a full MoE layer, whichever is larger.
     __attribute__((objc_precise_lifetime)) id<MTLBuffer> arena = alloc_shared(e->dev, 288UL << 20);
+    // Compare the same four-row suffix with and without a deferred prefix.
+    // Save the layer inputs before the eight-row pass overwrites them.
+    auto residual = alloc_shared(e->dev, 4 * Q4_HC_DIM * sizeof(float));
+    auto normalized = alloc_shared(e->dev, 4 * Q4_HC_DIM * sizeof(uint16_t));
+    std::vector<unsigned char> input(residual.length), norm_input(normalized.length);
+    std::vector<unsigned char> expected(residual.length), state(32*128*128*sizeof(float));
     for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
         @autoreleasepool {
             stage_layer(e, il, arena);
+            if (q4_is_gdn_layer(il)) {
+                memset(e->gdn_conv_states[il].contents, 0, e->gdn_conv_states[il].length);
+                memset(e->gdn_ssm_states[il].contents, 0, e->gdn_ssm_states[il].length);
+            }
             auto norm = il == 0 ? nullptr : il+1 < Q4_NUM_LAYERS ? &e->layers[il+1].hc_attn_norm : &e->output_hc_norm;
             for (auto &p : passes) {
                 bool prefill = &p == passes;
                 e->b_res_hc = p.residual;
                 e->b_xn = p.normalized;
+                bool split = !prefill && p.rows == 8 && q4_is_gdn_layer(il);
+                if (split) {
+                    memcpy(input.data(), (char *)p.residual.contents + residual.length, residual.length);
+                    memcpy(norm_input.data(), (char *)p.normalized.contents + normalized.length, normalized.length);
+                }
                 if (il == Q4_PLE_LAYER_ID)
                     memcpy(e->b_ple_emb.contents, ple.data() + (prefill ? 0 : prefix * Q4_HIDDEN),
                            p.rows * Q4_HIDDEN * sizeof(float));
@@ -90,9 +105,39 @@ static void profile(q4_engine_t *e, const int32_t *tokens, int n) {
                 if (prefill) encode_layer_batch(e, enc, il, 0, p.rows, il > 1, norm);
                 else encode_layer_verify_fast(e, enc, il, prefix, p.rows, il > 1, norm);
                 p.layers += submit(cb, enc);
+                if (!split) continue;
+
+                // The last three accepted raw rows become the convolution history.
+                auto conv = e->gdn_conv_states[il];
+                memcpy(conv.contents, (char *)e->v_gdn_raw_qkv[il].contents + Q4_GDN_CONV_DIM*4, conv.length);
+                e->b_res_hc = residual;
+                e->b_xn = normalized;
+                for (int skip : {4, 0}) {
+                    memcpy(residual.contents, input.data(), residual.length);
+                    memcpy(normalized.contents, norm_input.data(), normalized.length);
+                    cb = [e->queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                    e->pending_delta = skip;
+                    if (!skip) {
+                        // Materialize just the prefix, still saved at rows 0..3.
+                        encode_delta_verify(e, enc, il, 4);
+                        std::swap(e->gdn_ssm_states[il], e->gdn_ssm_alt[il]);
+                    }
+                    encode_layer_verify_fast(e, enc, il, prefix+4, 4, il > 1, norm);
+                    submit(cb, enc);
+                    auto final_state = e->gdn_ssm_alt[il];
+                    if (skip) {
+                        memcpy(expected.data(), residual.contents, residual.length);
+                        memcpy(state.data(), final_state.contents, state.size());
+                    } else {
+                        check(!memcmp(expected.data(), residual.contents, residual.length), "Replay residual mismatch");
+                        check(!memcmp(state.data(), final_state.contents, state.size()), "Replay state mismatch");
+                    }
+                }
             }
         }
     }
+    puts("All GDN layers matched eager state and residuals bit-for-bit.");
     stage_layer(e, -1, arena);
     double gpu;
     q4_engine_memory_stats(e, nullptr, &gpu);
@@ -128,7 +173,7 @@ int main(int argc, char **argv) {
             "Explain how a CPU and GPU can share physical memory. A computer with unified memory can";
         int n = q4_tokenizer_encode(&tok, text, tokens, 257);
         check(n >= 10 && n <= 256, "Provide 10 to 256 tokens");
-        auto e = load_engine("models", argc > 2 ? argv[2] : "src/kernels.metal", 256, staged);
+        auto e = load_engine("models", argc > 2 ? argv[2] : "src/kernels.metal", (n+63) & ~63, staged);
         check(e != nullptr, "Engine initialization failed");
         profile(e, tokens, n);
         q4_engine_destroy(e);
