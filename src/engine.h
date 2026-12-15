@@ -77,6 +77,9 @@ typedef struct {
     double draft_ms;         // time spent drafting
     double verify_ms;        // time spent in batched target verification
     double commit_ms;        // time spent in partial-accept GDN/PLE state commit
+    int count_routes;            // opt in to CPU accounting after fast verification
+    uint64_t verify_rows, retained_rows;
+    uint64_t unique_experts, discarded_experts;
 } q4_spec_stats_t;
 
 // Returns 1 if models/qwen4_mtp.m5bin (native Qwen4 blk.40 MTP head) is loaded

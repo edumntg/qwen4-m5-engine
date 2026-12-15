@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 
 #include "engine.h"
+#include "expert_stats.h"
 #include "m5_format.h"
 #include "engram.h"
 
@@ -292,6 +293,7 @@ struct q4_engine {
     id<MTLBuffer> b_attn_out;        // [B, 4096]  f32
     id<MTLBuffer> b_idx_k_raw;       // [B, 128]   f32
     id<MTLBuffer> b_router_logits;   // [B, 256] f32
+    bool count_routes = false;
     id<MTLBuffer> b_top_ids;         // [B, 8]     u32
     id<MTLBuffer> b_top_w;           // [B, 9]     f32
     id<MTLBuffer> b_moe_inter;       // [B, 8, 512] f16
@@ -965,7 +967,8 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         e->b_v_in       = alloc_shared(e->dev, MAX_B * Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM * 4);
         e->b_idx_k_raw  = alloc_shared(e->dev, MAX_B * Q4_QSA_IDX_HEAD_DIM * 4);
         e->b_router_logits = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS * 4);
-        e->b_top_ids    = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS_PER_TOK * 4);
+        e->b_top_ids    = alloc_shared(e->dev, std::max(MAX_B * Q4_NUM_EXPERTS_PER_TOK,
+                                                        Q4_NUM_LAYERS * q4_route_stride) * sizeof(uint32_t));
         e->b_top_w      = alloc_shared(e->dev, MAX_B * (Q4_NUM_EXPERTS_PER_TOK + 1) * 4);
         e->b_exp_counts   = alloc_shared(e->dev, Q4_NUM_EXPERTS * 4);
         // Metal expert lists have fixed stride 256 even for a small profiler arena.
@@ -3012,15 +3015,16 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     [enc setBuffer:e->v_rtr_logits          offset:0 atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(65, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+    NSUInteger route_offset = e->count_routes ? il * q4_route_stride * sizeof(uint32_t) : 0;
     [enc setComputePipelineState:e->pso_moe_rtr_sel_v];
     [enc setBuffer:e->v_rtr_logits offset:0 atIndex:0];
-    [enc setBuffer:e->b_top_ids    offset:0 atIndex:1];
+    [enc setBuffer:e->b_top_ids    offset:route_offset atIndex:1];
     [enc setBuffer:e->b_top_w      offset:0 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     // Compacted buckets + indirect dispatch arguments (gu + dn)
     [enc setComputePipelineState:e->pso_moe_buckets_c];
-    [enc setBuffer:e->b_top_ids      offset:0 atIndex:0];
+    [enc setBuffer:e->b_top_ids      offset:route_offset atIndex:0];
     [enc setBuffer:e->b_exp_counts   offset:0 atIndex:1];
     [enc setBuffer:e->b_exp_toks     offset:0 atIndex:2];
     [enc setBuffer:e->b_exp_slots    offset:0 atIndex:3];
@@ -3389,6 +3393,7 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
         }
 
         double tv0 = eng_now_ms();
+        e->count_routes = stats && stats->count_routes && B <= Q4_SPEC_FAST_B;
         run_target_verify_batch(e, vtoks, B, pos, p1, p2, engram_preloaded, emb_preloaded);
         double tv1 = eng_now_ms();
         if (stats) stats->verify_ms += (tv1 - tv0);
@@ -3425,6 +3430,10 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
             out_tokens[n_emit++] = bonus;
         }
         int n_keep = n_emit; // leave the last emitted token for the next step
+        if (e->count_routes) {
+            q4_count_routes(*stats, (const uint32_t *)e->b_top_ids.contents, B, n_keep);
+            e->count_routes = false;
+        }
 
         // 4. Commit exact GDN/PLE states + LAZY-QUEUE accepted MTP KV pairs (0.000 ms GPU on full accept, ZERO disk reads!)
         double tc0 = eng_now_ms();

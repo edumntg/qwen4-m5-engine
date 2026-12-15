@@ -67,3 +67,24 @@ verification can replay up to four accepted rows, subject to the 12-row
 capacity. Longer prefixes, switching to single-token decode or prefill, and
 growing the buffers all trigger a separate state update. Reset discards
 pending rows.
+
+## Expert reuse during generation
+
+Add `--bench-routes` to `--bench` or `--bench-suite` to count the experts
+selected for each fast verification batch (2–12 rows). For example, when
+the Mac has sufficient memory for the resident model, run
+
+```sh
+./build/bench_guard ./build/qwen4_m5 --bench -n 96 -t 0 --bench-routes
+```
+
+Each layer records its eight choices per input row. A repeated selection
+within that layer and batch contributes to the reuse percentage. A distinct
+expert counts as discarded only if **all** its rows were rejected. The same
+expert in the next batch is counted again. Single-token fallback and larger
+copy batches are excluded. The counter reads existing GPU outputs after
+verification. Its CPU bookkeeping is included in elapsed decode time, so
+omit the flag for speed comparisons.
+
+These counts describe the selected weights. Actual memory traffic also
+depends on cache hits and how often a kernel reloads a shared expert.

@@ -11,6 +11,15 @@
 #include <string.h>
 #include <time.h>
 
+static void print_routes(const q4_spec_stats_t &s) {
+    if (!s.unique_experts) return;
+    double slots = (double)s.verify_rows * Q4_NUM_LAYERS * Q4_NUM_EXPERTS_PER_TOK;
+    printf("[routes] Fast verify kept %llu/%llu rows, %llu distinct layer-expert pairs "
+           "(%.1f%% repeated selections), %llu used only by discarded rows (%.1f%%)\n",
+           s.retained_rows, s.verify_rows, s.unique_experts, 100.0 * (1 - s.unique_experts / slots),
+           s.discarded_experts, 100.0 * s.discarded_experts / s.unique_experts);
+}
+
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -32,6 +41,7 @@ static void print_usage(const char *prog) {
         "  --no-think   Append empty <think></think> block for fast direct answers\n"
         "  --bench      Benchmark warm prefill and decode (-n controls length)\n"
         "  --bench-suite Run five warm workloads (-t 0 for greedy)\n"
+        "  --bench-routes Count expert reuse and discarded work in fast verification\n"
         "  --bench-ids  Print generated token IDs after each suite workload\n"
         "  --profile    Run detailed per-component GPU stage profiler\n"
         "  --profile-spec Profile small-batch verify (B=2..12) & native Qwen4 MTP latency\n"
@@ -56,7 +66,7 @@ int main(int argc, char **argv) {
     int raw_mode = 0;
     int no_think = 1;
     int bench_mode = 0;
-    int bench_suite = 0, bench_ids = 0;
+    int bench_suite = 0, bench_ids = 0, bench_routes = 0;
     int profile_mode = 0;
     int profile_spec = 0;
     int serve_mode = 0;
@@ -91,6 +101,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--think") == 0) no_think = 0;
         else if (strcmp(argv[i], "--no-think") == 0) no_think = 1;
         else if (strcmp(argv[i], "--bench") == 0) bench_mode = 1;
+        else if (strcmp(argv[i], "--bench-routes") == 0) bench_routes = 1;
         else if (strcmp(argv[i], "--bench-ids") == 0) bench_ids = 1;
         else if (strcmp(argv[i], "--bench-suite") == 0) bench_suite = 1;
         else if (strcmp(argv[i], "--profile") == 0) profile_mode = 1;
@@ -238,6 +249,7 @@ int main(int argc, char **argv) {
             int pos = np, ng = 0;
             q4_spec_stats_t sstats;
             memset(&sstats, 0, sizeof(sstats));
+            sstats.count_routes = bench_routes;
             double td0 = now_ms();
             int32_t first_tok = (gp.temperature <= 1e-5f || gp.top_k == 1)
                 ? q4_engine_greedy_token(eng) : q4_sample_token(lg, &gp, &rng);
@@ -286,6 +298,7 @@ int main(int argc, char **argv) {
                 for (int j = 0; j < ng; ++j) printf(" %d", btoks[np + j]);
             }
             printf("\n");
+            print_routes(sstats);
         }
         double rss_gb = 0, gpu_gb = 0;
         q4_engine_memory_stats(eng, &rss_gb, &gpu_gb);
@@ -330,6 +343,7 @@ int main(int argc, char **argv) {
         char piece[512];
         q4_spec_stats_t sstats;
         memset(&sstats, 0, sizeof(sstats));
+        sstats.count_routes = bench_routes;
         double td0 = now_ms();
 
         // First token comes directly from prefill logits
@@ -392,6 +406,7 @@ int main(int argc, char **argv) {
                    sstats.draft_ms, sstats.verify_ms, sstats.commit_ms,
                    sstats.n_ngram_steps, sstats.n_mtp_drafts);
         }
+        print_routes(sstats);
         printf("[bench] Engram: %llu NVMe reads in %.1f ms (streamed table)\n", (unsigned long long)eng_reads, eng_ms);
         printf("[bench] Memory: RSS %.2f GB | Metal GPU %.2f GB\n", rss_gb, gpu_gb);
         free(btoks);
