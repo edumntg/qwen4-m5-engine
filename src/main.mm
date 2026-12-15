@@ -38,6 +38,7 @@ static void print_usage(const char *prog) {
         "  --spec <m>   Speculative decoding mode: off, ngram (0), mtp (1), hybrid (2, default), copy (3)\n"
         "  --draft <k>  Max speculative draft tokens per step (default: 5, max: 11)\n"
         "  --mtp-q2     Use Q2_G128 draft head if packed (otherwise Q4_0)\n"
+        "  --mtp-dense  Disable two-pass Q4 draft vocabulary screening\n"
         "  --mtp-vocab <n> Limit MTP draft rows only (0 for full vocabulary)\n"
         "  --mtp-pos-off <0|1> MTP RoPE position offset (default: 0)\n"
         "  --mtp-margin <f>    Adaptive MTP confidence early-stop margin (default: 1.4, 0 = off)\n"
@@ -63,6 +64,7 @@ int main(int argc, char **argv) {
     int spec_mode  = 2;     // -1=off, 0=ngram, 1=mtp, 2=hybrid
     int max_draft  = 5;
     int mtp_q2_lm  = 0;
+    int mtp_screen = 1;
     int mtp_pos_off = 0;
     float mtp_margin = 1.4f;
     int mtp_vocab = -1;
@@ -103,6 +105,7 @@ int main(int argc, char **argv) {
             else spec_mode = 2;
         }
         else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) max_draft = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--mtp-dense") == 0) mtp_screen = 0;
         else if (strcmp(argv[i], "--mtp-q2") == 0) mtp_q2_lm = 1;
         else if (strcmp(argv[i], "--mtp-pos-off") == 0 && i + 1 < argc) mtp_pos_off = atoi(argv[++i]);
         else if (strcmp(argv[i], "--mtp-margin") == 0 && i + 1 < argc) mtp_margin = (float)atof(argv[++i]);
@@ -123,6 +126,7 @@ int main(int argc, char **argv) {
     q4_engine_t *eng = q4_engine_create(model_dir, metal_src, gp.max_ctx);
     if (!eng) return 1;
     q4_engine_set_mtp_config(eng, mtp_pos_off, mtp_q2_lm, mtp_margin);
+    q4_engine_set_mtp_screen(eng, mtp_screen);
     if (mtp_vocab >= 0) q4_engine_set_mtp_vocab(eng, (uint32_t)mtp_vocab);
 
     if (spec_mode == 3) {

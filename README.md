@@ -30,6 +30,22 @@ No `llama.cpp`, no `MLX`, no `Core ML`, no `PyTorch` at runtime — just bare-me
 | **4. Code Refactoring (Grounded, 160 tok)** | 52.79 tok/s | **101.45 tok/s** | **1.92×** | 4.68 |
 | **5. Verbatim JSON Edit (Grounded, 160 tok)** | 52.65 tok/s | **85.58 tok/s** | **1.63×** | 3.72 |
 
+## Two-pass MTP proposal head
+
+For Q4 draft vocabularies with at least 8,192 rows and a multiple of 128
+rows, the engine first scores 512 of 2,048 channels. Within each group of
+32 tokens it keeps the four highest scores. It then recomputes those rows
+and all of the first 512 token IDs with all 2,048 channels. Keeping the
+lowest IDs helps preserve punctuation and whitespace in code.
+
+This changes which tokens the draft model proposes and may change its
+confidence margin. The target still checks every proposal against all
+248,320 rows. Use `--mtp-dense` to compare with the previous Q4 proposal
+head. The numbers in the original performance table predate this change.
+To compare the phases on a machine with sufficient free memory, use
+`--profile-spec` with and without `--mtp-dense`. See the
+[benchmark notes](benchmarks/README.md) for resource limits.
+
 ## Verified prompt copying on M5
 
 Use `--spec copy` for long passages that should stay close to the input. The default
@@ -112,7 +128,7 @@ qwen4-m5-engine/
 │   ├── pack_m5.c        # Multi-threaded C converter: GGUF -> M5-native core, Engram & MTP binaries
 │   └── gen_chart.py     # Generates docs/perf_progress.svg from benchmarks/history.json
 └── tests/
-    └── test_kernels.mm  # 15 numerical tests of Metal kernels on M5
+    └── test_kernels.mm  # 16 numerical tests of Metal kernels on M5
 ```
 
 ## Build & Run
@@ -120,7 +136,7 @@ qwen4-m5-engine/
 Only macOS 26 Command Line Tools (`clang` / `clang++`) are required — Metal 4 shaders compile at runtime via macOS's built-in Metal compiler (no full Xcode installation needed).
 
 ```bash
-# 1. Build packer, engine, and run all 15 Metal 4 GPU kernel unit tests
+# 1. Build packer, engine, and run all 16 Metal 4 GPU kernel unit tests
 make all test
 
 # 2. Download Qwen4-35B-A3B UD-Q4_K_S core + 20B IQ4_NL Engram GGUF shards into models/

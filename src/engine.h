@@ -85,6 +85,7 @@ int q4_engine_has_mtp(q4_engine_t *eng);
 // Configure MTP behavior: pos_offset (0 or 1 for RoPE alignment), use_q2_lm (0=Q4_0, 1=Q2_G128 draft LM),
 // min_margin (adaptive confidence cutoff; <=0 disables early stop)
 void q4_engine_set_mtp_config(q4_engine_t *eng, int pos_offset, int use_q2_lm, float min_margin);
+void q4_engine_set_mtp_screen(q4_engine_t *eng, int enable);
 void q4_engine_set_mtp_vocab(q4_engine_t *eng, uint32_t draft_vocab);
 
 // Enable long verified prompt copies in hybrid mode before prefill.

@@ -166,6 +166,9 @@ struct q4_engine {
     id<MTLComputePipelineState> pso_gdn_conv_commit;
     id<MTLComputePipelineState> pso_gdn_delta_verify;
     id<MTLComputePipelineState> pso_mtp_eh_concat;
+    id<MTLComputePipelineState> pso_mtp_screen, pso_mtp_pick, pso_mtp_rerank;
+    id<MTLBuffer> mtp_candidates;
+    bool mtp_screen = true;
 
     // Zero-SRAM, zero-spill compile-time-unrolled B = 2..12 verify pipelines
     id<MTLComputePipelineState> pso_gemv_q4_b[9];
@@ -720,6 +723,10 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         e->pso_gdn_conv_commit    = make_pso(e->dev, e->lib, @"gdn_conv1d_commit");
         e->pso_gdn_delta_verify   = make_pso(e->dev, e->lib, @"gdn_delta_rule_verify");
         e->pso_mtp_eh_concat      = make_pso(e->dev, e->lib, @"mtp_eh_norm_concat_f16");
+        e->pso_mtp_screen = make_pso(e->dev, e->lib, @"mtp_screen");
+        e->pso_mtp_pick = make_pso(e->dev, e->lib, @"mtp_pick");
+        e->pso_mtp_rerank = make_pso(e->dev, e->lib, @"mtp_rerank");
+        e->mtp_candidates = alloc_shared(e->dev, (Q4_VOCAB_SIZE / 8) * sizeof(uint32_t));
 
         for (int b = 2; b <= 8; ++b) {
             e->pso_gemv_q4_b[b]      = make_pso(e->dev, e->lib, [NSString stringWithFormat:@"gemv_q4_0_b%d", b]);
@@ -1824,6 +1831,38 @@ static void queue_mtp_kv_pair(q4_engine_t *e, const float *emb_2048, const float
     e->mtp_pend_cnt++;
 }
 
+static bool use_mtp_shortlist(const q4_engine_t *e, uint32_t rows) {
+    return e->mtp_screen && e->output_w.dtype == M5_DTYPE_Q4_0 &&
+           rows >= 8192 && rows % 128 == 0;
+}
+
+// Only the proposal distribution uses this two-pass projection. Each SIMD
+// group selects four of 32 rows and the full target still checks every draft.
+static void encode_mtp_shortlist(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, uint32_t rows) {
+    [enc setComputePipelineState:e->pso_mtp_screen];
+    [enc setBuffer:e->output_w.buf offset:e->output_w.offset atIndex:0];
+    [enc setBuffer:e->buf_cur offset:0 atIndex:1];
+    [enc setBuffer:e->buf_logits offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(rows / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [enc setComputePipelineState:e->pso_mtp_pick];
+    [enc setBuffer:e->buf_logits offset:0 atIndex:0];
+    [enc setBuffer:e->mtp_candidates offset:0 atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(rows / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [enc setComputePipelineState:e->pso_mtp_rerank];
+    [enc setBuffer:e->output_w.buf offset:e->output_w.offset atIndex:0];
+    [enc setBuffer:e->buf_cur offset:0 atIndex:1];
+    [enc setBuffer:e->buf_logits offset:0 atIndex:2];
+    [enc setBuffer:e->mtp_candidates offset:0 atIndex:3];
+    // The first 512 rows include punctuation, whitespace and individual
+    // characters. Keep them all to avoid crowding them out in code.
+    constexpr uint32_t prefix = 512;
+    [enc setBytes:&prefix length:sizeof(prefix) atIndex:4];
+    uint32_t candidates = prefix + (rows - prefix) / 8;
+    [enc dispatchThreadgroups:MTLSizeMake(candidates / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
 // Single-token MTP draft step: takes (tok, h_in in buf_mtp_h_cur) at mtp_pos,
 // flushes any lazy pending MTP KV pairs in the SAME command buffer, updates buf_mtp_h_cur,
 // optionally copies the loaded embedding into emb_out_2048 (zero-disk verify!), and returns draft token + margin!
@@ -1863,7 +1902,7 @@ static int32_t run_mtp_draft_step(q4_engine_t *e, int32_t tok, int mtp_pos, floa
     // 3. MTP final HC mixer (skip_norm = true since fused above!) -> buf_cur[2048]
     encode_hc_mix(e, enc, e->mtp_hc_head_norm, e->mtp_hc_head_down, e->mtp_hc_head_up, false, true);
 
-    // 4. Draft LM head (exact Q4_0 output.weight over top mtp_draft_vocab BPE rows -> 3.8x faster & 100% lossless!)
+    // 4. Draft LM head. Custom sizes that do not fill a group use dense Q4.
     uint32_t dvocab = (e->mtp_draft_vocab > 0 && e->mtp_draft_vocab < Q4_VOCAB_SIZE) ? e->mtp_draft_vocab : Q4_VOCAB_SIZE;
     if (e->mtp_use_q2_lm && e->output_q2_w.buf != nil) {
         uint32_t K = Q4_HIDDEN, N = dvocab;
@@ -1876,6 +1915,8 @@ static int32_t run_mtp_draft_step(q4_engine_t *e, int32_t tok, int mtp_pos, floa
         [enc setBytes:&N  length:4 atIndex:4];
         [enc setBytes:&sc length:4 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (use_mtp_shortlist(e, dvocab)) {
+        encode_mtp_shortlist(e, enc, dvocab);
     } else {
         encode_gemv(e, enc, e->output_w, e->buf_cur, 0, e->buf_logits, 0, Q4_HIDDEN, dvocab, 1.0f);
     }
@@ -2562,6 +2603,10 @@ void q4_engine_set_mtp_config(q4_engine_t *e, int pos_offset, int use_q2_lm, flo
     if (use_q2_lm && !e->mtp_use_q2_lm)
         fprintf(stderr, "[engine] output_q2.weight unavailable, using Q4_0 for MTP drafts.\n");
     e->mtp_min_margin = min_margin;
+}
+
+void q4_engine_set_mtp_screen(q4_engine_t *e, int enable) {
+    if (e) e->mtp_screen = enable != 0;
 }
 
 void q4_engine_set_mtp_vocab(q4_engine_t *e, uint32_t draft_vocab) {
@@ -3598,7 +3643,8 @@ void q4_engine_profile_spec(q4_engine_t *e) {
                 std::sort(samples, samples + 5);
                 if (!q2) first = token;
                 printf("  MTP 1-step median (%s LM): %.2f ms (tok=%d, margin=%.2f%s)\n",
-                       q2 ? "Q2_G128" : "Q4_0", samples[2], token, margin,
+                       q2 ? "Q2_G128" : (use_mtp_shortlist(e, e->mtp_draft_vocab) ? "Q4_0 screened" : "Q4_0 dense"),
+                       samples[2], token, margin,
                        q2 ? (token == first ? ", same=YES" : ", same=NO") : "");
             }
             e->mtp_use_q2_lm = saved_q2;

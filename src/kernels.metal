@@ -186,6 +186,68 @@ kernel void gemv_q4_0(
     }
 }
 
+// Draft-only shortlist. Score the leading channels of each vocabulary row,
+// then re-evaluate the strongest rows with all 2048 input channels.
+#define DRAFT_KEEP 4
+#define DRAFT_LANES 16
+inline float draft_dot(device const block_q4_0 &w, device const float4 *xb, float acc) {
+    device const packed_uchar4 *q4 = (device const packed_uchar4 *)w.qs;
+    float sq = 0.0f, sx = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint g = 0; g < 4; ++g) {
+        float4 xl = xb[g], xh = xb[g + 4];
+        sx += (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+        uchar4 a = uchar4(q4[g]);
+        sq += dot(float4(a & uchar4(15u)), xl) + dot(float4(a >> uchar4(4u)), xh);
+    }
+    return fma(float(w.d), sq - 8.0f * sx, acc);
+}
+
+kernel void mtp_screen(device const block_q4_0 *w [[buffer(0)]],
+                       device const float4 *x [[buffer(1)]],
+                       device float *scores [[buffer(2)]],
+                       uint tid [[thread_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tid / DRAFT_LANES;
+    uint block = lane % DRAFT_LANES;
+    float v = draft_dot(w[row * 64 + block], x + block * 8, 0.f);
+    for (uint i = DRAFT_LANES / 2; i; i >>= 1) v += simd_shuffle_xor(v, i);
+    if (block == 0) scores[row] = v;
+}
+
+kernel void mtp_pick(device float *scores [[buffer(0)]],
+                     device uint *ids [[buffer(1)]],
+                     uint tid [[thread_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    float v = scores[tid];
+    scores[tid] = -INFINITY;
+    for (uint j = 0; j < DRAFT_KEEP; ++j) {
+        float best = simd_max(v);
+        uint winner = simd_min(v == best ? lane : 32u);
+        if (lane == winner) {
+            ids[(tid / 32) * DRAFT_KEEP + j] = tid;
+            v = -INFINITY;
+        }
+    }
+}
+
+kernel void mtp_rerank(device const block_q4_0 *w [[buffer(0)]],
+                       device const float4 *x [[buffer(1)]],
+                       device float *scores [[buffer(2)]],
+                       device const uint *ids [[buffer(3)]],
+                       constant uint &prefix [[buffer(4)]],
+                       uint tid [[thread_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    uint slot = tid / 32;
+    uint row = slot < prefix ? slot : ids[slot - prefix + (prefix / 32) * DRAFT_KEEP];
+    float a = draft_dot(w[row * 64 + lane], x + lane * 8, 0.f);
+    a = draft_dot(w[row * 64 + lane + 32], x + (lane + 32) * 8, a);
+    a = simd_sum(a);
+    if (lane == 0) scores[row] = a;
+}
+#undef DRAFT_KEEP
+#undef DRAFT_LANES
+
 // Wide Q4_0 GEMV for huge N >= 8192 (LM Head 248K, GDN qkv_gate 12K, QSA q 8K):
 // 2 rows per simdgroup + packed_uchar4 -> loads x[K] ONCE per 2 rows!
 kernel void gemv_q4_0_wide(

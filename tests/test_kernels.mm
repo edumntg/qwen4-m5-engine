@@ -1096,6 +1096,64 @@ int main() {
             if (!ok) return 1;
         }
 
+        // The four winners of each SIMD group must be rescored over all 2048
+        // channels. An equal screening score must favor the lower token ID.
+        {
+            constexpr uint32_t rows = 640, prefix = 512;
+            auto alloc = [&](size_t bytes) {
+                return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            };
+            auto weight = alloc(rows * 64 * sizeof(m5_block_q4_0));
+            auto x = alloc(2048 * sizeof(float));
+            auto logits = alloc(rows * sizeof(float));
+            auto ids = alloc(rows / 8 * sizeof(uint32_t));
+            for (int i = 0; i < 2048; ++i) ((float *)x.contents)[i] = 1.f;
+            for (uint32_t r = 0; r < rows; ++r) {
+                unsigned lane = r % 32;
+                for (int j = 0; j < 64; ++j) {
+                    auto &w = ((m5_block_q4_0 *)weight.contents)[64 * r + j];
+                    w.d = f32_to_fp16(1.f);
+                    // Screening order 31, 30, 29, 0 (all other lanes tied).
+                    int level = j < 16 ? (lane >= 29 ? lane - 28 : 0) : (lane == 0 ? 5 : 1);
+                    memset(w.qs, (8 + level) * 17, sizeof(w.qs));
+                }
+            }
+            auto cb = [q commandBuffer];
+            auto enc = [cb computeCommandEncoder];
+            for (int i = 0; i < 3; ++i) {
+                NSString *name = i == 0 ? @"mtp_screen" : i == 1 ? @"mtp_pick" : @"mtp_rerank";
+                auto p = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&err];
+                if (!p) return 1;
+                [enc setComputePipelineState:p];
+                if (i == 1) {
+                    [enc setBuffer:logits offset:0 atIndex:0];
+                    [enc setBuffer:ids offset:0 atIndex:1];
+                } else {
+                    [enc setBuffer:weight offset:0 atIndex:0];
+                    [enc setBuffer:x offset:0 atIndex:1];
+                    [enc setBuffer:logits offset:0 atIndex:2];
+                    if (i == 2) {
+                        [enc setBuffer:ids offset:0 atIndex:3];
+                        [enc setBytes:&prefix length:sizeof(prefix) atIndex:4];
+                    }
+                }
+                NSUInteger groups = i == 0 ? rows / 8 : i == 1 ? rows / 128 : (prefix + (rows-prefix)/8)/4;
+                [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            bool ok = !cb.error;
+            for (uint32_t r = 0; r < rows; ++r) {
+                unsigned lane = r % 32;
+                float expected = lane == 0 ? 5 * 1536.f :
+                                 lane >= 29 ? (lane - 28) * 512.f + 1536.f : r < prefix ? 1536.f : -INFINITY;
+                ok &= ((float *)logits.contents)[r] == expected;
+            }
+            printf("[%s] MTP shortlist (ties, full reranking and rejected rows)\n", ok ? "PASS" : "FAIL");
+            if (!ok) return 1;
+        }
+
         printf("\nALL M5 METAL 4 KERNEL TESTS PASSED!\n");
     }
     return 0;
