@@ -266,42 +266,42 @@ struct q4_engine {
     id<MTLBuffer> buf_argmax_out;    // [1]   i32
     id<MTLBuffer> buf_router_f16;    // [40, 256, 2048] fp16 (40 MiB)
 
-    // Batched prefill arena (max B = 64 tokens; ~22 MB total)
-    id<MTLBuffer> b_emb;             // [64, 2048] f32
-    id<MTLBuffer> b_res_hc;          // [64, 8192] f32
-    id<MTLBuffer> b_xn;              // [64, 8192] f32
-    id<MTLBuffer> b_f16_tmp;         // [64, 8192] f16 (input scratch for NAX GEMM)
-    id<MTLBuffer> b_hc_lo_inj;       // [64, 260]  f32
-    id<MTLBuffer> b_hc_gate;         // [64, 8192] f32
-    id<MTLBuffer> b_cur;             // [64, 2048] f32
-    id<MTLBuffer> b_block_out;       // [64, 2048] f32
-    id<MTLBuffer> b_ple_emb;         // [64, 2048] f32
-    id<MTLBuffer> b_ple_key;         // [64, 8192] f32
-    id<MTLBuffer> b_ple_val;         // [64, 2048] f32
-    id<MTLBuffer> b_ple_gated;       // [64, 8192] f32
-    id<MTLBuffer> b_ple_normed;      // [64, 8192] f32
-    id<MTLBuffer> b_qkvz;            // [64, 12288] f32
-    id<MTLBuffer> b_ba;              // [64, 64]    f32
-    id<MTLBuffer> b_qkv_conv;        // [64, 8192]  f32
-    id<MTLBuffer> b_gdn_out;         // [64, 4096]  f32
-    id<MTLBuffer> b_q_full;          // [64, 8192]  f32
-    id<MTLBuffer> b_k_in;            // [64, 512]   f32
-    id<MTLBuffer> b_v_in;            // [64, 512]   f32
-    id<MTLBuffer> b_q_cur;           // [64, 4096]  f32
-    id<MTLBuffer> b_q_gate;          // [64, 4096]  f32
-    id<MTLBuffer> b_attn_out;        // [64, 4096]  f32
-    id<MTLBuffer> b_idx_k_raw;       // [64, 128]   f32
-    id<MTLBuffer> b_router_logits;   // [128, 256] f32
-    id<MTLBuffer> b_top_ids;         // [128, 8]     u32
-    id<MTLBuffer> b_top_w;           // [128, 9]     f32
-    id<MTLBuffer> b_moe_inter;       // [128, 8, 512] f16
-    id<MTLBuffer> b_moe_slot_out;    // [128, 8, 2048] f32
+    // Batched prefill arena (up to 256 tokens, some buffers share storage)
+    id<MTLBuffer> b_emb;             // [B, 2048] f32
+    id<MTLBuffer> b_res_hc;          // [B, 8192] f32
+    id<MTLBuffer> b_xn;              // [B, 8192] f16
+    id<MTLBuffer> b_f16_tmp;         // [B, 8192] f16 (input scratch for NAX GEMM)
+    id<MTLBuffer> b_hc_lo_inj;       // [B, 260]  f32
+    id<MTLBuffer> b_hc_gate;         // [B, 8192] f32
+    id<MTLBuffer> b_cur;             // [B, 2048] f32
+    id<MTLBuffer> b_block_out;       // [B, 2048] f32
+    id<MTLBuffer> b_ple_emb;         // [B, 2048] f32
+    id<MTLBuffer> b_ple_key;         // [B, 8192] f32
+    id<MTLBuffer> b_ple_val;         // [B, 2048] f32
+    id<MTLBuffer> b_ple_gated;       // [B, 8192] f32
+    id<MTLBuffer> b_ple_normed;      // [B, 8192] f32
+    id<MTLBuffer> b_qkvz;            // [B, 12288] f32
+    id<MTLBuffer> b_ba;              // [B, 64]    f32
+    id<MTLBuffer> b_qkv_conv;        // [B, 8192]  f32
+    id<MTLBuffer> b_gdn_out;         // [B, 4096]  f32
+    id<MTLBuffer> b_q_full;          // [B, 8192]  f32
+    id<MTLBuffer> b_k_in;            // [B, 512]   f32
+    id<MTLBuffer> b_v_in;            // [B, 512]   f32
+    id<MTLBuffer> b_q_cur;           // [B, 4096]  f32
+    id<MTLBuffer> b_q_gate;          // [B, 4096]  f32
+    id<MTLBuffer> b_attn_out;        // [B, 4096]  f32
+    id<MTLBuffer> b_idx_k_raw;       // [B, 128]   f32
+    id<MTLBuffer> b_router_logits;   // [B, 256] f32
+    id<MTLBuffer> b_top_ids;         // [B, 8]     u32
+    id<MTLBuffer> b_top_w;           // [B, 9]     f32
+    id<MTLBuffer> b_moe_inter;       // [B, 8, 512] f16
+    id<MTLBuffer> b_moe_slot_out;    // [B, 8, 2048] f16
     id<MTLBuffer> b_exp_counts;      // [256] u32
-    id<MTLBuffer> b_exp_toks;        // [256, 128] u32
-    id<MTLBuffer> b_exp_slots;       // [256, 128] u32
-    id<MTLBuffer> b_sh_gate;         // [128, 512]   f32
-    id<MTLBuffer> b_sh_up;           // [128, 512]   f32
-    id<MTLBuffer> b_sh_out;          // [128, 2048]  f32
+    id<MTLBuffer> b_exp_toks;        // [256, 256] u32
+    id<MTLBuffer> b_exp_slots;       // [256, 256] u32
+    id<MTLBuffer> b_sh_gate;         // [B, 512]   f32
+    id<MTLBuffer> b_sh_up;           // [B, 512]   f32
+    id<MTLBuffer> b_sh_out;          // [B, 2048]  f32
 
     // Speculative verification arena (non-destructive GDN/PLE + batched 248K logits)
     id<MTLBuffer> buf_ple_conv_alt;
@@ -341,10 +341,7 @@ struct q4_engine {
     id<MTLBuffer> buf_mtp_router_f16;
     id<MTLBuffer> mtp_k_cache;
     id<MTLBuffer> mtp_v_cache;
-    id<MTLBuffer> mtp_idx_k_raw;
-    id<MTLBuffer> mtp_idx_k_pool;
     id<MTLBuffer> buf_mtp_h_last;    // [8192] f32 latest accepted trunk res_hc
-    id<MTLBuffer> buf_mtp_h_cur;     // [8192] f32 working h during chained drafting
     id<MTLBuffer> buf_mtp_eh_f16;    // [64 * 4 * 4096] f16
     id<MTLBuffer> buf_mtp_h_batch;   // [64 * 8192] f32
     id<MTLBuffer> buf_mtp_emb_batch; // [64 * 2048] f32
@@ -787,7 +784,9 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         if (e->core_mmap == MAP_FAILED) { perror("mmap core"); q4_engine_destroy(e); return NULL; }
 
         const m5_core_header_t *hdr = (const m5_core_header_t *)e->core_mmap;
-        if (hdr->magic != M5_CORE_MAGIC || hdr->version != M5_CORE_VERSION) {
+        if (e->core_size < sizeof(*hdr) || hdr->magic != M5_CORE_MAGIC || hdr->version != M5_CORE_VERSION ||
+            hdr->n_tensors > M5_MAX_TENSORS ||
+            hdr->n_tensors > (e->core_size - sizeof(*hdr)) / sizeof(m5_tensor_entry_t)) {
             fprintf(stderr, "[engine] Invalid qwen4_core.m5bin header\n");
             q4_engine_destroy(e);
             return NULL;
@@ -800,10 +799,42 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
             return nullptr;
         }
 
+        // Only the converted router is used by the GPU. Keep its FP32
+        // source pageable instead of wiring both versions into Metal.
+        constexpr size_t router_elems = (size_t)Q4_NUM_EXPERTS * Q4_HIDDEN;
+        e->buf_router_f16 = alloc_shared(e->dev, Q4_NUM_LAYERS * router_elems * sizeof(__fp16));
+        auto is_router = [](const m5_tensor_entry_t &w) {
+            return strnstr(w.name, ".ffn_gate_inp.weight", sizeof(w.name)) != nullptr;
+        };
+        auto skip_gpu = [&](const m5_tensor_entry_t &w) {
+            return is_router(w) || (stage && stage(w));
+        };
+
         // Create zero-copy MTLBuffer chunks (each <= 1.5 GB, aligned to 16 KB Apple Silicon page)
         const uint64_t MAX_CHUNK = 1536ULL * 1024ULL * 1024ULL;
         uint32_t i = 0;
         while (i < hdr->n_tensors) {
+            if (is_router(entries[i])) {
+                const auto &w = entries[i++];
+                int il = -1;
+                if (sscanf(w.name, "blk.%d.", &il) != 1 || il < 0 || il >= Q4_NUM_LAYERS ||
+                    e->layers[il].ffn_gate_inp.buf || w.dtype != M5_DTYPE_F32 ||
+                    w.nbytes != router_elems * sizeof(float) ||
+                    w.offset > e->core_size || w.nbytes > e->core_size - w.offset) {
+                    fprintf(stderr, "[engine] Invalid FP32 router\n");
+                    q4_engine_destroy(e);
+                    return nullptr;
+                }
+                const float *src = (const float *)((const uint8_t *)e->core_mmap + w.offset);
+                auto dst = (__fp16 *)e->buf_router_f16.contents + il * router_elems;
+                for (size_t k = 0; k < router_elems; ++k) dst[k] = (__fp16)src[k];
+                TensorRef &ref = e->layers[il].ffn_gate_inp;
+                ref.buf = e->buf_router_f16;
+                ref.offset = il * router_elems * sizeof(__fp16);
+                ref.dtype = M5_DTYPE_F16;
+                memcpy(ref.dims, w.dims, sizeof(ref.dims));
+                continue;
+            }
             if (stage && stage(entries[i])) {
                 ++i;
                 continue;
@@ -812,7 +843,7 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
             uint32_t j = i;
             uint64_t chunk_end = chunk_start;
             while (j < hdr->n_tensors) {
-                if (stage && stage(entries[j])) break;
+                if (skip_gpu(entries[j])) break;
                 uint64_t t_end = (entries[j].offset + entries[j].nbytes + 16383ULL) & ~16383ULL;
                 if (j > i && (t_end - chunk_start) > MAX_CHUNK) break;
                 chunk_end = t_end;
@@ -843,6 +874,14 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
                 bind_tensor(e, entries[k].name, ref);
             }
             i = j;
+        }
+
+        for (const auto &layer : e->layers) {
+            if (!layer.ffn_gate_inp.buf) {
+                fprintf(stderr, "[engine] Missing MoE router\n");
+                q4_engine_destroy(e);
+                return nullptr;
+            }
         }
 
         // Allocate static shared activation + state buffers
@@ -887,58 +926,53 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         e->buf_argmax_ids  = alloc_shared(e->dev, 256 * 4);
         e->buf_argmax_out  = alloc_shared(e->dev, 4);
 
-        // Convert all 40 layers' F32 MoE router matrices (84 MB) to FP16 (42 MB) once at load time!
-        // Cuts MoE router DRAM bandwidth in HALF on every decode token and prefill chunk (zero repacking!).
-        const size_t router_elems = (size_t)Q4_NUM_EXPERTS * (size_t)Q4_HIDDEN;
-        e->buf_router_f16 = alloc_shared(e->dev, (size_t)Q4_NUM_LAYERS * router_elems * sizeof(__fp16));
-        __fp16 *r_dst = (__fp16 *)e->buf_router_f16.contents;
-        for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
-            TensorRef &R = e->layers[il].ffn_gate_inp;
-            const float *src_f32 = (const float *)((const uint8_t *)R.buf.contents + R.offset);
-            __fp16 *dst_l = r_dst + (size_t)il * router_elems;
-            for (size_t k = 0; k < router_elems; ++k) dst_l[k] = (__fp16)src_f32[k];
-            R.buf    = e->buf_router_f16;
-            R.offset = (NSUInteger)((size_t)il * router_elems * sizeof(__fp16));
-        }
-
         // Batched prefill arena (max B = 256 tokens -> 2x weight reuse, single-pass up to 256-tok prompts!)
         const size_t MAX_B = stage && e->max_ctx < 256 ? e->max_ctx : 256;
+        // Scratch lifetimes in the serial compute encoder. Each row finishes
+        // before the next phase starts. Only one token mixer runs per layer.
+        //   phase            A                 B              C
+        //   PLE              key               gated          value
+        //   HC               gate
+        //   GDN              qkvz              qkv_conv       gdn_out
+        //   QSA              q_full -> attn    q_cur          q_gate
+        //   MoE              slot_out          sh_out         inter
+        // Keep PLE normed, per-layer delta inputs and all CPU-prefetched
+        // embeddings separate. Their lifetimes span multiple phases.
+        constexpr size_t a = Q4_GDN_CONV_DIM + Q4_GDN_VAL_DIM;
+        constexpr size_t b = Q4_GDN_CONV_DIM, c = Q4_GDN_VAL_DIM;
+        constexpr size_t q = Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM;
+        static_assert(a >= Q4_HC_DIM && a >= 2*q && 2*a >= Q4_NUM_EXPERTS_PER_TOK * Q4_HIDDEN);
+        static_assert(b >= Q4_HC_DIM && b >= q && b >= Q4_HIDDEN);
+        static_assert(c >= Q4_HIDDEN && c >= q && 2*c >= Q4_NUM_EXPERTS_PER_TOK * Q4_MOE_INTER_SIZE);
+        e->b_qkvz = alloc_shared(e->dev, MAX_B * a * sizeof(float));
+        e->b_qkv_conv = alloc_shared(e->dev, MAX_B * b * sizeof(float));
+        e->b_gdn_out = alloc_shared(e->dev, MAX_B * c * sizeof(float));
+        e->b_hc_gate = e->b_ple_key = e->b_q_full = e->b_attn_out = e->b_moe_slot_out = e->b_qkvz;
+        e->b_ple_gated = e->b_q_cur = e->b_sh_out = e->b_qkv_conv;
+        e->b_ple_val = e->b_q_gate = e->b_moe_inter = e->b_gdn_out;
+
         e->b_emb        = alloc_shared(e->dev, MAX_B * Q4_HIDDEN * 4);
         e->b_res_hc     = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 4);
         e->b_xn         = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 2);
         e->b_f16_tmp    = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 2);
         e->b_hc_lo_inj  = alloc_shared(e->dev, MAX_B * (Q4_HC_LOWRANK + Q4_HC_COUNT) * 4);
-        e->b_hc_gate    = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 4);
         e->b_cur        = alloc_shared(e->dev, MAX_B * Q4_HIDDEN * 4);
         e->b_block_out  = alloc_shared(e->dev, MAX_B * Q4_HIDDEN * 4);
         e->b_ple_emb    = alloc_shared(e->dev, MAX_B * Q4_HIDDEN * 4);
-        e->b_ple_key    = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 4);
-        e->b_ple_val    = alloc_shared(e->dev, MAX_B * Q4_HIDDEN * 4);
-        e->b_ple_gated  = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 4);
         e->b_ple_normed = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 4);
-        e->b_qkvz       = alloc_shared(e->dev, MAX_B * (Q4_GDN_CONV_DIM + Q4_GDN_VAL_DIM) * 4);
         e->b_ba         = alloc_shared(e->dev, MAX_B * (Q4_GDN_V_HEADS * 2) * 4);
-        e->b_qkv_conv   = alloc_shared(e->dev, MAX_B * Q4_GDN_CONV_DIM * 4);
-        e->b_gdn_out    = alloc_shared(e->dev, MAX_B * Q4_GDN_VAL_DIM * 4);
-        e->b_q_full     = alloc_shared(e->dev, MAX_B * Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM * 2 * 4);
         e->b_k_in       = alloc_shared(e->dev, MAX_B * Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM * 4);
         e->b_v_in       = alloc_shared(e->dev, MAX_B * Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM * 4);
-        e->b_q_cur      = alloc_shared(e->dev, MAX_B * Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM * 4);
-        e->b_q_gate     = alloc_shared(e->dev, MAX_B * Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM * 4);
-        e->b_attn_out   = alloc_shared(e->dev, MAX_B * Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM * 4);
         e->b_idx_k_raw  = alloc_shared(e->dev, MAX_B * Q4_QSA_IDX_HEAD_DIM * 4);
         e->b_router_logits = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS * 4);
         e->b_top_ids    = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS_PER_TOK * 4);
         e->b_top_w      = alloc_shared(e->dev, MAX_B * (Q4_NUM_EXPERTS_PER_TOK + 1) * 4);
-        e->b_moe_inter    = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS_PER_TOK * Q4_MOE_INTER * 2);
-        e->b_moe_slot_out = alloc_shared(e->dev, MAX_B * Q4_NUM_EXPERTS_PER_TOK * Q4_HIDDEN * 2);
         e->b_exp_counts   = alloc_shared(e->dev, Q4_NUM_EXPERTS * 4);
         // Metal expert lists have fixed stride 256 even for a small profiler arena.
         e->b_exp_toks     = alloc_shared(e->dev, Q4_NUM_EXPERTS * 256 * 4);
         e->b_exp_slots    = alloc_shared(e->dev, Q4_NUM_EXPERTS * 256 * 4);
         e->b_sh_gate      = alloc_shared(e->dev, MAX_B * Q4_SHARED_INTER_SIZE * 4);
         e->b_sh_up        = alloc_shared(e->dev, MAX_B * Q4_SHARED_INTER_SIZE * 4);
-        e->b_sh_out       = alloc_shared(e->dev, MAX_B * Q4_HIDDEN * 4);
 
         for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
             if (q4_is_gdn_layer(il)) {
@@ -1015,9 +1049,6 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
                         // MTP KV cache (1 QSA layer = ~9 MB) + scratch
                         e->mtp_k_cache       = alloc_shared(e->dev, (size_t)e->max_ctx * Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM * 2);
                         e->mtp_v_cache       = alloc_shared(e->dev, (size_t)e->max_ctx * Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM * 2);
-                        e->mtp_idx_k_raw     = alloc_shared(e->dev, (size_t)e->max_ctx * Q4_QSA_IDX_HEAD_DIM * 2);
-                        e->mtp_idx_k_pool    = alloc_shared(e->dev, (size_t)(e->max_ctx / 4 + 1) * Q4_QSA_IDX_HEAD_DIM * 2);
-                        e->buf_mtp_h_cur     = alloc_shared(e->dev, Q4_HC_DIM * 4);
                         e->buf_mtp_eh_f16    = alloc_shared(e->dev, 64 * Q4_HC_COUNT * (2 * Q4_HIDDEN) * 2);
                         e->buf_mtp_h_batch   = alloc_shared(e->dev, 64 * Q4_HC_DIM * 4);
                         e->buf_mtp_emb_batch = alloc_shared(e->dev, 64 * Q4_HIDDEN * 4);
@@ -1027,7 +1058,7 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
             }
         }
 
-        if (!stage) printf("[engine] Loaded %u GPU tensors across %lu zero-copy chunks (%.2f GB) | Engram: %.2f GB NVMe F_NOCACHE | MTP: %s\n",
+        if (!stage) printf("[engine] Loaded %u tensors (%lu zero-copy chunks + FP16 routers, %.2f GB core file) | Engram: %.2f GB NVMe F_NOCACHE | MTP: %s\n",
                hdr->n_tensors, (unsigned long)[e->weight_chunks count],
                (double)e->core_size / 1e9,
                (double)(e->engram.engram_hdr.n_rows * e->engram.engram_hdr.row_bytes) / 1e9,
@@ -1887,10 +1918,13 @@ static void encode_mtp_shortlist(q4_engine_t *e, id<MTLComputeCommandEncoder> en
     [enc dispatchThreadgroups:MTLSizeMake(candidates / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
-// Single-token MTP draft step: takes (tok, h_in in buf_mtp_h_cur) at mtp_pos,
-// flushes any lazy pending MTP KV pairs in the SAME command buffer, updates buf_mtp_h_cur,
-// optionally copies the loaded embedding into emb_out_2048 (zero-disk verify!), and returns draft token + margin!
-static int32_t run_mtp_draft_step(q4_engine_t *e, int32_t tok, int mtp_pos, float *out_margin, float *emb_out_2048 = NULL) {
+// The first draft consumes the last verified hidden state. Subsequent
+// drafts read the previous projection in place. The concat dispatch finishes
+// reading it before eh_proj overwrites buf_res_hc in the same serial encoder.
+// Batched KV updates use a separate buffer (b_res_hc).
+static int32_t run_mtp_draft_step(q4_engine_t *e, int32_t tok, int mtp_pos,
+                                  id<MTLBuffer> hidden, float *out_margin,
+                                  float *emb_out_2048 = NULL) {
     embed_lookup_row(&e->engram, tok, (float *)e->buf_emb.contents);
     if (emb_out_2048) memcpy(emb_out_2048, e->buf_emb.contents, Q4_HIDDEN * 4);
 
@@ -1906,7 +1940,7 @@ static int32_t run_mtp_draft_step(q4_engine_t *e, int32_t tok, int mtp_pos, floa
     // 1. [e_norm ; h_norm_s] -> Zero-SRAM L1-resident Q8_0 eh_proj (M=4) -> buf_res_hc[8192]
     [enc setComputePipelineState:e->pso_mtp_eh_concat];
     [enc setBuffer:e->buf_emb        offset:0 atIndex:0];
-    [enc setBuffer:e->buf_mtp_h_cur  offset:0 atIndex:1];
+    [enc setBuffer:hidden            offset:0 atIndex:1];
     [enc setBuffer:e->mtp_enorm.buf  offset:e->mtp_enorm.offset atIndex:2];
     [enc setBuffer:e->mtp_hnorm.buf  offset:e->mtp_hnorm.offset atIndex:3];
     [enc setBuffer:e->buf_mtp_eh_f16 offset:0 atIndex:4];
@@ -1948,11 +1982,6 @@ static int32_t run_mtp_draft_step(q4_engine_t *e, int32_t tok, int mtp_pos, floa
     // 5. GPU argmax + top1-top2 margin over dvocab
     encode_gpu_argmax_batch_n(e, enc, e->buf_logits, 1, dvocab);
     [enc endEncoding];
-
-    // Save buf_res_hc -> buf_mtp_h_cur for next chained draft step
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    [blit copyFromBuffer:e->buf_res_hc sourceOffset:0 toBuffer:e->buf_mtp_h_cur destinationOffset:0 size:Q4_HC_DIM * 4];
-    [blit endEncoding];
 
     [cb commit];
     [cb waitUntilCompleted];
@@ -3250,7 +3279,6 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
                 engram_lookup_sync(es, t0, p1, p2, ple_base);
             });
 
-            memcpy(e->buf_mtp_h_cur.contents, e->buf_mtp_h_last.contents, Q4_HC_DIM * 4);
             int32_t cur_tok = t0;
             int32_t prev_t = p1;
             int mtp_base = pos - 1 + e->mtp_pos_offset;
@@ -3258,7 +3286,9 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
             for (int d = 0; d < max_draft; ++d) {
                 float margin = 0.0f;
                 // Copies cur_tok embedding directly into b_emb[d] -> ZERO redundant disk reads in verify!
-                int32_t dtok = run_mtp_draft_step(e, cur_tok, mtp_base + d, &margin, emb_base + (size_t)d * Q4_HIDDEN);
+                id<MTLBuffer> hidden = d == 0 ? e->buf_mtp_h_last : e->buf_res_hc;
+                int32_t dtok = run_mtp_draft_step(e, cur_tok, mtp_base + d, hidden, &margin,
+                                                  emb_base + (size_t)d * Q4_HIDDEN);
                 drafts[K++] = dtok;
                 if (d == 0) used_mtp_d0 = 1;
                 if (stats) stats->n_mtp_drafts++;
@@ -3446,8 +3476,7 @@ void q4_engine_profile_spec(q4_engine_t *e) {
         q4_engine_forward_token(e, toks[0], toks[63], toks[62], 64, 1);
         run_target_verify_batch(e, toks, 4, 65, toks[0], toks[63]);
         if (e->has_mtp) {
-            memcpy(e->buf_mtp_h_cur.contents, e->buf_mtp_h_last.contents, Q4_HC_DIM * 4);
-            float mw = 0; run_mtp_draft_step(e, toks[0], 64, &mw);
+            float mw = 0; run_mtp_draft_step(e, toks[0], 64, e->buf_mtp_h_last, &mw);
         }
 
         printf("\n=== SPECULATIVE VERIFY & MTP LATENCY PROFILE (WARM) ===\n");
@@ -3677,9 +3706,8 @@ void q4_engine_profile_spec(q4_engine_t *e) {
                 double samples[5];
                 int32_t token = -1;
                 for (int trial = 0; trial < 6; ++trial) {
-                    memcpy(e->buf_mtp_h_cur.contents, e->buf_mtp_h_last.contents, Q4_HC_DIM * 4);
                     double start = eng_now_ms();
-                    token = run_mtp_draft_step(e, toks[0], 64, &margin);
+                    token = run_mtp_draft_step(e, toks[0], 64, e->buf_mtp_h_last, &margin);
                     if (trial) samples[trial - 1] = eng_now_ms() - start;
                 }
                 std::sort(samples, samples + 5);
