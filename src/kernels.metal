@@ -4147,18 +4147,15 @@ kernel void moe_verify_down_q2(
     }
 }
 
-// Compact active experts for indirect dispatch (1 TG x 256 threads)
-// Writes active_exps[0..n_active-1] and TWO MTLDispatchThreadgroupsIndirectArguments:
-//   ind_gu[3] = { 128, n_active, 1 }   (512/4 = 128)
-//   ind_dn[3] = { 256, n_active, 1 }   (2048/8 = 256 -> 2 rows/simdgroup = 8 rows/TG!)
-kernel void moe_build_buckets_compact(
+// A batch has at most B * Q4_TOP_K experts. Fill the unused tail with
+// a sentinel so fixed-size grids can skip it before any weight access.
+kernel void moe_build_buckets_direct(
     device const uint *top_ids     [[buffer(0)]], // [B, 8]
     device uint       *exp_counts  [[buffer(1)]], // [256]
     device uint       *exp_toks    [[buffer(2)]], // [256, 256]
     device uint       *exp_slots   [[buffer(3)]], // [256, 256]
     device uint       *active_exps [[buffer(4)]], // [256]
-    device uint       *ind_args    [[buffer(5)]], // [6]: [0..2]=gu, [3..5]=dn
-    constant uint     &B           [[buffer(6)]],
+    constant uint     &B           [[buffer(5)]],
     uint e                         [[thread_index_in_threadgroup]])
 {
     uint cnt = 0;
@@ -4188,14 +4185,7 @@ kernel void moe_build_buckets_compact(
         n_act += counts[i];
     }
     if (active) active_exps[rank] = e;
-    if (e == 0) {
-        ind_args[0] = Q4_MOE_INTER / 4; // 128 (1 row/simdgroup -> high occupancy + register-pinned Q2!)
-        ind_args[1] = n_act;
-        ind_args[2] = 1;
-        ind_args[3] = Q4_HIDDEN / 8;    // 256 (2 rows/simdgroup -> 8 rows/TG!)
-        ind_args[4] = n_act;
-        ind_args[5] = 1;
-    }
+    if (e >= n_act && e < B * Q4_TOP_K) active_exps[e] = Q4_NUM_EXPERTS;
 }
 
 // Expand all four 2-bit fields with one indexed load. Keep the 2 KiB
@@ -4222,6 +4212,7 @@ kernel void moe_verify_gate_up_compact(
     uint  simd_id                     [[simdgroup_index_in_threadgroup]])
 {
     uint exp_id = active_exps[tgid.y];
+    if (exp_id >= Q4_NUM_EXPERTS) return;
     uint cnt = exp_counts[exp_id];
     uint row = tgid.x * 4 + simd_id;
     if (row >= Q4_MOE_INTER) return;
@@ -4266,7 +4257,7 @@ kernel void moe_verify_gate_up_compact(
     }
 }
 
-// Compacted Indirect Zero-SRAM Register-Pinned Down-Projection: 2 rows/simdgroup + ONCE-loaded uint32 weights!
+// Compacted Zero-SRAM Register-Pinned Down-Projection: 2 rows/simdgroup + ONCE-loaded uint32 weights!
 kernel void moe_verify_down_compact(
     device const half    *inter_f16   [[buffer(0)]],
     device const uint8_t *w_down_exp  [[buffer(1)]],
@@ -4280,6 +4271,7 @@ kernel void moe_verify_down_compact(
     uint  simd_id                     [[simdgroup_index_in_threadgroup]])
 {
     uint exp_id = active_exps[tgid.y];
+    if (exp_id >= Q4_NUM_EXPERTS) return;
     uint cnt = exp_counts[exp_id];
     uint row0 = (tgid.x * 4 + simd_id) * 2;
     if (row0 >= Q4_HIDDEN) return;

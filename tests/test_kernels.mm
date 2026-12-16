@@ -853,7 +853,7 @@ int main() {
         }
 
         // --------------------------------------------------------------------
-        // Test 9: Compacted Indirect MoE Verify (GU + DN + Fused Shared Expert)
+        // Test 9: Compacted MoE Verify (GU + DN + Fused Shared Expert)
         // --------------------------------------------------------------------
         {
             const uint32_t B = 4, NEXP = 16;
@@ -868,7 +868,6 @@ int main() {
             id<MTLBuffer> bTok  = [dev newBufferWithLength:256*256*4 options:MTLResourceStorageModeShared];
             id<MTLBuffer> bSlot = [dev newBufferWithLength:256*256*4 options:MTLResourceStorageModeShared];
             id<MTLBuffer> bAct  = [dev newBufferWithLength:256*4 options:MTLResourceStorageModeShared];
-            id<MTLBuffer> bInd  = [dev newBufferWithLength:6*4 options:MTLResourceStorageModeShared];
             id<MTLBuffer> bInt  = [dev newBufferWithLength:B*8*512*2 options:MTLResourceStorageModeShared];
             id<MTLBuffer> bSOut = [dev newBufferWithLength:B*8*2048*2 options:MTLResourceStorageModeShared];
             id<MTLBuffer> bShY  = [dev newBufferWithLength:B*512*2 options:MTLResourceStorageModeShared];
@@ -899,7 +898,7 @@ int main() {
                 quant_q4_0(tmp, (m5_block_q4_0 *)((uint8_t *)bWus.contents + r*64*18), 2048);
             }
 
-            id<MTLComputePipelineState> pB  = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_build_buckets_compact"] error:&err];
+            id<MTLComputePipelineState> pB  = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_build_buckets_direct"] error:&err];
             id<MTLComputePipelineState> pGU = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_verify_gate_up_compact"] error:&err];
             id<MTLComputePipelineState> pDN = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_verify_down_compact"] error:&err];
             id<MTLComputePipelineState> pSH = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_sh_gu_b4"] error:&err];
@@ -909,8 +908,8 @@ int main() {
             [enc setComputePipelineState:pB];
             [enc setBuffer:bIds offset:0 atIndex:0]; [enc setBuffer:bCnt offset:0 atIndex:1];
             [enc setBuffer:bTok offset:0 atIndex:2]; [enc setBuffer:bSlot offset:0 atIndex:3];
-            [enc setBuffer:bAct offset:0 atIndex:4]; [enc setBuffer:bInd offset:0 atIndex:5];
-            [enc setBytes:&B length:4 atIndex:6];
+            [enc setBuffer:bAct offset:0 atIndex:4];
+            [enc setBytes:&B length:4 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             [enc setComputePipelineState:pGU];
@@ -918,20 +917,28 @@ int main() {
             [enc setBuffer:bWue offset:0 atIndex:2]; [enc setBuffer:bCnt offset:0 atIndex:3];
             [enc setBuffer:bTok offset:0 atIndex:4]; [enc setBuffer:bSlot offset:0 atIndex:5];
             [enc setBuffer:bAct offset:0 atIndex:6]; [enc setBuffer:bInt offset:0 atIndex:7];
-            [enc dispatchThreadgroupsWithIndirectBuffer:bInd indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_MOE_INTER_SIZE / 4, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             [enc setComputePipelineState:pDN];
             [enc setBuffer:bInt offset:0 atIndex:0]; [enc setBuffer:bWde offset:0 atIndex:1];
             [enc setBuffer:bCnt offset:0 atIndex:2]; [enc setBuffer:bTok offset:0 atIndex:3];
             [enc setBuffer:bSlot offset:0 atIndex:4]; [enc setBuffer:bAct offset:0 atIndex:5];
             [enc setBuffer:bSOut offset:0 atIndex:6];
-            [enc dispatchThreadgroupsWithIndirectBuffer:bInd indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_SIZE / 8, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             [enc setComputePipelineState:pSH];
             [enc setBuffer:bWgs offset:0 atIndex:0]; [enc setBuffer:bWus offset:0 atIndex:1];
             [enc setBuffer:bXh  offset:0 atIndex:2]; [enc setBuffer:bShY offset:0 atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(512 / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            if (cb.error) return 1;
+            for (uint32_t i = 0; i < B * 8; ++i) {
+                uint32_t expected = i < NEXP ? i : Q4_NUM_EXPERTS;
+                if (((uint32_t *)bAct.contents)[i] != expected) {
+                    fprintf(stderr, "[FAIL] Expert list or padding at %u\n", i);
+                    return 1;
+                }
+            }
 
             float *int_ref = (float *)calloc(B * 8 * 512, 4);
             float *dn_ref  = (float *)calloc(B * 8 * 2048, 4);
@@ -967,7 +974,7 @@ int main() {
             float d_gu = max_abs_diff(int_g, int_ref, B*8*512);
             float d_dn = max_abs_diff(dn_g,  dn_ref,  B*8*2048);
             float d_sh = max_abs_diff(sh_g,  sh_ref,  B*512);
-            printf("[%s] moe_verify_compact (Indirect Q2_G128 + Fused Shared B=4): gu=%.6f dn=%.6f sh=%.6f\n",
+            printf("[%s] moe_verify_compact (Direct Q2_G128 + Fused Shared B=4): gu=%.6f dn=%.6f sh=%.6f\n",
                    (d_gu < 3e-2f && d_dn < 5e-2f && d_sh < 3e-2f) ? "PASS" : "FAIL", d_gu, d_dn, d_sh);
             free(int_ref); free(dn_ref); free(sh_ref); free(int_g); free(dn_g); free(sh_g);
             if (d_gu >= 3e-2f || d_dn >= 5e-2f || d_sh >= 3e-2f) return 1;

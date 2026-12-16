@@ -96,6 +96,12 @@ copy batches are excluded. The counter reads existing GPU outputs after
 verification. Its CPU bookkeeping is included in elapsed decode time, so
 omit the flag for speed comparisons.
 
+For batches of 2–12 rows, verification submits a fixed grid of eight
+expert slots per row. The bucket kernel packs distinct expert IDs at the
+front and marks unused slots with ID 256. Both projections exit before
+loading weights for those slots. A repeated expert still processes all its
+selected rows. This removes both indirect dispatches per layer.
+
 These counts describe the selected weights. Actual memory traffic also
 depends on cache hits and how often a kernel reloads a shared expert.
 

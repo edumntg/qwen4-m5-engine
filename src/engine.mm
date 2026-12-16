@@ -342,7 +342,6 @@ struct q4_engine {
     id<MTLBuffer> v_xn_f32;          // [8, 8192] f32 for register-direct B <= 8 verify
     id<MTLBuffer> v_rtr_logits;      // [8, 257]  f32 for moe_router_gemv_batch
     id<MTLBuffer> v_active_exps;     // [256]     u32 compacted active expert IDs
-    id<MTLBuffer> v_moe_ind_args;    // [6]       u32 indirect dispatch args (gu + dn)
 
     // Native Qwen4 MTP (blk.40.* from optional qwen4_mtp.m5bin)
     int           has_mtp;
@@ -779,7 +778,7 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         e->pso_swiglu_f32_ip  = make_pso(e->dev, e->lib, @"swiglu_mul_f32_inplace");
         e->pso_moe_v_gu       = make_pso(e->dev, e->lib, @"moe_verify_gate_up_q2");
         e->pso_moe_v_dn       = make_pso(e->dev, e->lib, @"moe_verify_down_q2");
-        e->pso_moe_buckets_c  = make_pso(e->dev, e->lib, @"moe_build_buckets_compact");
+        e->pso_moe_buckets_c  = make_pso(e->dev, e->lib, @"moe_build_buckets_direct");
         e->pso_moe_v_gu_c     = make_pso(e->dev, e->lib, @"moe_verify_gate_up_compact");
         e->pso_moe_v_dn_c     = make_pso(e->dev, e->lib, @"moe_verify_down_compact");
         e->pso_f32_to_f16_v4  = make_pso(e->dev, e->lib, @"f32_to_f16_vec4");
@@ -1061,8 +1060,8 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         resize_verify_buffers(e, Q4_SPEC_FAST_B, stage != nullptr);
         e->v_xn_f32         = alloc_shared(e->dev, Q4_SPEC_FAST_B * Q4_HC_DIM * 4);
         e->v_rtr_logits     = alloc_shared(e->dev, Q4_SPEC_FAST_B * (Q4_NUM_EXPERTS + 1) * 4);
+        static_assert(Q4_SPEC_FAST_B * Q4_NUM_EXPERTS_PER_TOK <= Q4_NUM_EXPERTS);
         e->v_active_exps    = alloc_shared(e->dev, Q4_NUM_EXPERTS * 4);
-        e->v_moe_ind_args   = alloc_shared(e->dev, 6 * 4);
         e->buf_mtp_h_last   = alloc_shared(e->dev, Q4_HC_DIM * 4);
 
         // Optional Native Qwen4 MTP (blk.40.* from models/qwen4_mtp.m5bin)
@@ -3073,7 +3072,7 @@ static void encode_delta_verify(q4_engine_t *e, id<MTLComputeCommandEncoder> enc
     [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_V_HEADS, 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
-// Ultra-fast Zero-SRAM Register-Direct + Compacted Indirect MoE Layer Verify for B = 2..12!
+// Ultra-fast Zero-SRAM Register-Direct + Compacted MoE Layer Verify for B = 2..12!
 static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder> __strong &enc,
                                      int il, uint32_t start_pos, uint32_t B,
                                      bool attn_xn_ready, const TensorRef *next_norm_after_ffn,
@@ -3187,7 +3186,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     encode_hc_combine_and_norm_verify_fast(e, enc, L.hc_ffn_norm, B);
     encode_hc_mix_verify_fast(e, enc, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, B, true, true);
 
-    // 5. Compacted Indirect MoE + Fused Shared Expert Gate+Up+SwiGLU -> FP16 b_sh_gate!
+    // 5. Compacted MoE + Fused Shared Expert Gate+Up+SwiGLU -> FP16 b_sh_gate!
     [enc setComputePipelineState:e->pso_moe_sh_gu_b[B]];
     [enc setBuffer:L.ffn_gate_shexp.buf offset:L.ffn_gate_shexp.offset atIndex:0];
     [enc setBuffer:L.ffn_up_shexp.buf   offset:L.ffn_up_shexp.offset   atIndex:1];
@@ -3210,18 +3209,17 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     if (e->cached) bind_cached_experts(e, il, *command, enc, e->b_top_ids, route_offset, B);
-    // Compacted buckets + indirect dispatch arguments (gu + dn)
+    // Compact buckets and mark unused entries in the fixed grid.
     [enc setComputePipelineState:e->pso_moe_buckets_c];
     [enc setBuffer:e->b_top_ids      offset:route_offset atIndex:0];
     [enc setBuffer:e->b_exp_counts   offset:0 atIndex:1];
     [enc setBuffer:e->b_exp_toks     offset:0 atIndex:2];
     [enc setBuffer:e->b_exp_slots    offset:0 atIndex:3];
     [enc setBuffer:e->v_active_exps  offset:0 atIndex:4];
-    [enc setBuffer:e->v_moe_ind_args offset:0 atIndex:5];
-    [enc setBytes:&B length:4 atIndex:6];
+    [enc setBytes:&B length:4 atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(Q4_NUM_EXPERTS, 1, 1)];
 
-    // Routed Q2_G128 Gate+Up+SwiGLU (indirect dispatch!) + Shared Down (reads FP16 b_sh_gate!)
+    // Routed Q2_G128 Gate+Up+SwiGLU + Shared Down (reads FP16 b_sh_gate!)
     [enc setComputePipelineState:e->pso_moe_v_gu_c];
     [enc setBuffer:e->b_f16_tmp        offset:0 atIndex:0];
     [enc setBuffer:L.ffn_gate_exps.buf offset:L.ffn_gate_exps.offset atIndex:1];
@@ -3231,12 +3229,12 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     [enc setBuffer:e->b_exp_slots      offset:0 atIndex:5];
     [enc setBuffer:e->v_active_exps    offset:0 atIndex:6];
     [enc setBuffer:e->b_moe_inter      offset:0 atIndex:7];
-    [enc dispatchThreadgroupsWithIndirectBuffer:e->v_moe_ind_args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(Q4_MOE_INTER_SIZE / 4, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     encode_gemv_q4_wide_h(e, enc, L.ffn_down_shexp, e->b_sh_gate, Q4_SHARED_INTER_SIZE, e->b_sh_out, Q4_HIDDEN,
                           B, Q4_SHARED_INTER_SIZE, Q4_HIDDEN, 1.0f);
 
-    // Routed Q2_G128 Down (2 rows/simdgroup + indirect dispatch -> 20x fewer TGs!)
+    // Routed Q2_G128 Down (2 rows/simdgroup)
     [enc setComputePipelineState:e->pso_moe_v_dn_c];
     [enc setBuffer:e->b_moe_inter      offset:0 atIndex:0];
     [enc setBuffer:L.ffn_down_exps.buf offset:L.ffn_down_exps.offset atIndex:1];
@@ -3245,7 +3243,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     [enc setBuffer:e->b_exp_slots      offset:0 atIndex:4];
     [enc setBuffer:e->v_active_exps    offset:0 atIndex:5];
     [enc setBuffer:e->b_moe_slot_out   offset:0 atIndex:6];
-    [enc dispatchThreadgroupsWithIndirectBuffer:e->v_moe_ind_args indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_SIZE / 8, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     [enc setComputePipelineState:e->pso_moe_red_sh];
     [enc setBuffer:e->b_moe_slot_out offset:0 atIndex:0];
@@ -3753,7 +3751,7 @@ void q4_engine_profile_spec(q4_engine_t *e) {
                    B, (B <= 12) ? "FastReg" : "NAX m16", tv, tc, (double)B * 1000.0 / tv);
         }
 
-        // 2b. Per-stage GPU breakdown of NEW Half4 Wide + Indirect MoE Verify (B = 4)!
+        // 2b. Per-stage GPU breakdown of NEW Half4 Wide + Direct MoE Verify (B = 4)!
         {
             uint32_t B = 4, pos = 65;
             double v_hc = 0, v_gdn_mm = 0, v_gdn_rec = 0, v_qsa_mm = 0, v_qsa_att = 0;
@@ -3879,8 +3877,8 @@ void q4_engine_profile_spec(q4_engine_t *e) {
                     [enc setComputePipelineState:e->pso_moe_buckets_c];
                     [enc setBuffer:e->b_top_ids offset:0 atIndex:0]; [enc setBuffer:e->b_exp_counts offset:0 atIndex:1];
                     [enc setBuffer:e->b_exp_toks offset:0 atIndex:2]; [enc setBuffer:e->b_exp_slots offset:0 atIndex:3];
-                    [enc setBuffer:e->v_active_exps offset:0 atIndex:4]; [enc setBuffer:e->v_moe_ind_args offset:0 atIndex:5];
-                    [enc setBytes:&B length:4 atIndex:6];
+                    [enc setBuffer:e->v_active_exps offset:0 atIndex:4];
+                    [enc setBytes:&B length:4 atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(Q4_NUM_EXPERTS, 1, 1)];
                     [enc endEncoding];
                     v_moe_sh += gpu_ms(cb);
@@ -3893,7 +3891,7 @@ void q4_engine_profile_spec(q4_engine_t *e) {
                     [enc setBuffer:L.ffn_up_exps.buf offset:L.ffn_up_exps.offset atIndex:2]; [enc setBuffer:e->b_exp_counts offset:0 atIndex:3];
                     [enc setBuffer:e->b_exp_toks offset:0 atIndex:4]; [enc setBuffer:e->b_exp_slots offset:0 atIndex:5];
                     [enc setBuffer:e->v_active_exps offset:0 atIndex:6]; [enc setBuffer:e->b_moe_inter offset:0 atIndex:7];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:e->v_moe_ind_args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(Q4_MOE_INTER_SIZE / 4, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     encode_gemv_q4_wide_h(e, enc, L.ffn_down_shexp, e->b_sh_gate, Q4_SHARED_INTER_SIZE, e->b_sh_out, Q4_HIDDEN, B, Q4_SHARED_INTER_SIZE, Q4_HIDDEN, 1.0f);
                     [enc endEncoding];
                     v_moe_gu += gpu_ms(cb);
@@ -3906,7 +3904,7 @@ void q4_engine_profile_spec(q4_engine_t *e) {
                     [enc setBuffer:e->b_exp_counts offset:0 atIndex:2]; [enc setBuffer:e->b_exp_toks offset:0 atIndex:3];
                     [enc setBuffer:e->b_exp_slots offset:0 atIndex:4]; [enc setBuffer:e->v_active_exps offset:0 atIndex:5];
                     [enc setBuffer:e->b_moe_slot_out offset:0 atIndex:6];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:e->v_moe_ind_args indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_SIZE / 8, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     [enc setComputePipelineState:e->pso_moe_red_sh];
                     [enc setBuffer:e->b_moe_slot_out offset:0 atIndex:0]; [enc setBuffer:e->b_sh_out offset:0 atIndex:1];
                     [enc setBuffer:e->b_top_w offset:0 atIndex:2]; [enc setBuffer:e->b_block_out offset:0 atIndex:3];
@@ -3938,8 +3936,8 @@ void q4_engine_profile_spec(q4_engine_t *e) {
             printf("  QSA Half4Wide B=4 (10x): %6.1f ms (%4.1f%%)\n", v_qsa_mm,  100.0 * v_qsa_mm / sum);
             printf("  QSA Attention (10x):     %6.1f ms (%4.1f%%)\n", v_qsa_att, 100.0 * v_qsa_att / sum);
             printf("  MoE Router+Shared (40x): %6.1f ms (%4.1f%%)\n", v_moe_sh,  100.0 * v_moe_sh / sum);
-            printf("  MoE Indirect GU (40x):   %6.1f ms (%4.1f%%)\n", v_moe_gu,  100.0 * v_moe_gu / sum);
-            printf("  MoE Indirect DN (40x):   %6.1f ms (%4.1f%%)\n", v_moe_dn,  100.0 * v_moe_dn / sum);
+            printf("  MoE Direct GU (40x):   %6.1f ms (%4.1f%%)\n", v_moe_gu,  100.0 * v_moe_gu / sum);
+            printf("  MoE Direct DN (40x):   %6.1f ms (%4.1f%%)\n", v_moe_dn,  100.0 * v_moe_dn / sum);
             printf("  LM Head Half4Wide(248K): %6.1f ms (%4.1f%%)\n", v_lm,      100.0 * v_lm / sum);
             printf("  Argmax Batch (4x248K):   %6.1f ms (%4.1f%%)\n", v_arg,     100.0 * v_arg / sum);
             printf("  Layer-1 PLE:             %6.1f ms (%4.1f%%)\n", v_ple,     100.0 * v_ple / sum);
