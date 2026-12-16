@@ -3008,6 +3008,34 @@ kernel void gemv_q2_g128_wide(
 }
 
 // Batched 2-Stage Parallel GPU Greedy Argmax + Top-2 Margin over [B, N] logits!
+
+struct TopPair {
+    float first, second;
+    int id;
+};
+
+// Each lane owns distinct token IDs. Only the winning lane contributes
+// its runner-up. Another lane with an equal maximum yields a zero margin.
+inline TopPair simd_top_pair(TopPair v) {
+    float best = simd_max(v.first);
+    int winner = simd_min(v.first == best ? v.id : 0x7fffffff);
+    float second = simd_max(v.id == winner ? v.second : v.first);
+    return {best, second, winner};
+}
+
+// Eight SIMD groups of 32 lanes reduce through one shared-memory barrier.
+inline TopPair group_top_pair(TopPair v, threadgroup TopPair *partial, uint lane, uint group) {
+    TopPair p = simd_top_pair(v);
+    if (lane == 0) partial[group] = p;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (group == 0) {
+        TopPair item = {-INFINITY, -INFINITY, 0};
+        if (lane < 8) item = partial[lane];
+        p = simd_top_pair(item);
+    }
+    return p;
+}
+
 // Stage 1: grid = (256, B, 1), threads = (256, 1, 1)
 kernel void argmax_stage1_batch(
     device const float *logits [[buffer(0)]], // [B, N]
@@ -3016,7 +3044,9 @@ kernel void argmax_stage1_batch(
     device float       *p_val2 [[buffer(3)]], // [B, 256] (second-highest logit for confidence margin!)
     constant uint      &N      [[buffer(4)]],
     uint2 tgid                 [[threadgroup_position_in_grid]],
-    uint  tid                  [[thread_index_in_threadgroup]])
+    uint  tid                  [[thread_index_in_threadgroup]],
+    uint  lane                 [[thread_index_in_simdgroup]],
+    uint  group                [[simdgroup_index_in_threadgroup]])
 {
     uint blk = tgid.x, b = tgid.y;
     device const float *row = logits + (ulong)b * (ulong)N;
@@ -3028,27 +3058,12 @@ kernel void argmax_stage1_batch(
         if (v > v1) { v2 = v1; v1 = v; i1 = int(i); }
         else if (v > v2) { v2 = v; }
     }
-    threadgroup float sv1[256], sv2[256];
-    threadgroup int   si1[256];
-    sv1[tid] = v1; sv2[tid] = v2; si1[tid] = i1;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) {
-            float a1 = sv1[tid], a2 = sv2[tid]; int ai = si1[tid];
-            float b1 = sv1[tid + s], b2 = sv2[tid + s]; int bi = si1[tid + s];
-            if (b1 > a1 || (b1 == a1 && bi < ai)) {
-                sv1[tid] = b1; si1[tid] = bi;
-                sv2[tid] = max(a1, b2);
-            } else {
-                sv2[tid] = max(a2, b1);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    threadgroup TopPair partial[8];
+    TopPair result = group_top_pair({v1, v2, i1}, partial, lane, group);
     if (tid == 0) {
-        p_val1[b * 256 + blk] = sv1[0];
-        p_id1[b * 256 + blk]  = si1[0];
-        p_val2[b * 256 + blk] = sv2[0];
+        p_val1[b * 256 + blk] = result.first;
+        p_id1[b * 256 + blk]  = result.id;
+        p_val2[b * 256 + blk] = result.second;
     }
 }
 
@@ -3060,31 +3075,17 @@ kernel void argmax_stage2_batch(
     device int         *out_ids    [[buffer(3)]], // [B]
     device float       *out_margin [[buffer(4)]], // [B] (top1 - top2 logit margin)
     uint2 tgid                     [[threadgroup_position_in_grid]],
-    uint  tid                      [[thread_index_in_threadgroup]])
+    uint  tid                  [[thread_index_in_threadgroup]],
+    uint  lane                 [[thread_index_in_simdgroup]],
+    uint  group                [[simdgroup_index_in_threadgroup]])
 {
     uint b = tgid.y;
-    threadgroup float sv1[256], sv2[256];
-    threadgroup int   si1[256];
-    sv1[tid] = p_val1[b * 256 + tid];
-    si1[tid] = p_id1[b * 256 + tid];
-    sv2[tid] = p_val2[b * 256 + tid];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) {
-            float a1 = sv1[tid], a2 = sv2[tid]; int ai = si1[tid];
-            float b1 = sv1[tid + s], b2 = sv2[tid + s]; int bi = si1[tid + s];
-            if (b1 > a1 || (b1 == a1 && bi < ai)) {
-                sv1[tid] = b1; si1[tid] = bi;
-                sv2[tid] = max(a1, b2);
-            } else {
-                sv2[tid] = max(a2, b1);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    threadgroup TopPair partial[8];
+    uint i = b * 256 + tid;
+    TopPair result = group_top_pair({p_val1[i], p_val2[i], p_id1[i]}, partial, lane, group);
     if (tid == 0) {
-        out_ids[b]    = si1[0];
-        out_margin[b] = sv1[0] - sv2[0];
+        out_ids[b] = result.id;
+        out_margin[b] = result.first - result.second;
     }
 }
 

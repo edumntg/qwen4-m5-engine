@@ -1179,6 +1179,69 @@ int main() {
             if (!ok) return 1;
         }
 
+        // Greedy verification and MTP use the same two-stage argmax.
+        {
+            auto alloc = [&](size_t bytes) {
+                return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            };
+            constexpr uint32_t B = 8;
+            auto logits = alloc(B * Q4_VOCAB_SIZE * 4);
+            auto best = alloc(B * 256 * 4), runner = alloc(B * 256 * 4), index = alloc(B * 256 * 4);
+            auto out = alloc(B * 4), margin = alloc(B * 4);
+            auto first = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"argmax_stage1_batch"] error:&err];
+            auto second = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"argmax_stage2_batch"] error:&err];
+            if (!first || !second) return 1;
+            const uint32_t sizes[] = {8191, 65536, 131584, Q4_VOCAB_SIZE};
+            for (uint32_t n : sizes) {
+                auto x = (float *)logits.contents;
+                for (uint32_t i = 0; i < n*B; ++i) x[i] = randf();
+                x[0] = x[31] = 4.f;
+                x[n+32] = x[n+255] = 4.f;
+                x[2*n+257] = x[3*n-1] = 4.f;
+                for (uint32_t j = 0; j < n; ++j) x[3*n+j] = -INFINITY;
+                x[3*n] = 0.f;
+                if (n > 65537) {
+                    x[4*n+1] = 3.f;
+                    x[4*n+65537] = 4.f;
+                    x[5*n+1] = x[5*n+65537] = 4.f;
+                }
+                auto cb = [q commandBuffer];
+                auto enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:first];
+                [enc setBuffer:logits offset:0 atIndex:0];
+                [enc setBuffer:best offset:0 atIndex:1];
+                [enc setBuffer:index offset:0 atIndex:2];
+                [enc setBuffer:runner offset:0 atIndex:3];
+                [enc setBytes:&n length:4 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(256,B,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                [enc setComputePipelineState:second];
+                [enc setBuffer:best offset:0 atIndex:0];
+                [enc setBuffer:index offset:0 atIndex:1];
+                [enc setBuffer:runner offset:0 atIndex:2];
+                [enc setBuffer:out offset:0 atIndex:3];
+                [enc setBuffer:margin offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1,B,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.error) return 1;
+                for (uint32_t row = 0; row < B; ++row) {
+                    float a = -INFINITY, b = -INFINITY;
+                    uint32_t id = 0;
+                    for (uint32_t j = 0; j < n; ++j) {
+                        float v = x[row*n+j];
+                        if (v > a) { b = a; a = v; id = j; }
+                        else if (v > b) b = v;
+                    }
+                    if (((uint32_t *)out.contents)[row] != id || ((float *)margin.contents)[row] != a-b) {
+                        fprintf(stderr, "[FAIL] Batched argmax row %u, vocab %u\n", row, n);
+                        return 1;
+                    }
+                }
+            }
+            puts("[PASS] Batched argmax and margins (ties, sparse logits, strided rows)");
+        }
+
         printf("\nALL M5 METAL 4 KERNEL TESTS PASSED!\n");
     }
     return 0;
