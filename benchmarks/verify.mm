@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <vector>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 
 using Buffer = id<MTLBuffer>;
@@ -43,7 +44,7 @@ int main(int argc, char **argv) {
             return nil;
         };
         // Four disjoint sets of experts and projection rows to cycle through cache.
-        constexpr uint32_t K = 2048, N = 12288, groups = 4, maxB = 6;
+        constexpr uint32_t K = 2048, N = 12288, groups = 4, maxB = 8;
         constexpr size_t matrix = K * N / 32 * 18, expert = K * 512 / 128 * 36;
         Buffer proj = weights("output.weight", groups * matrix);
         Buffer gate = weights("blk.0.ffn_gate_exps.weight", groups * maxB * 8 * expert);
@@ -52,8 +53,17 @@ int main(int argc, char **argv) {
         fclose(f);
         Buffer x = alloc(maxB*K*2), y = alloc(maxB*N*4), inter = alloc(maxB*8*512*2), slots = alloc(maxB*8*K*2);
         Buffer counts = alloc(256*4), tokens = alloc(256*256*4), indices = alloc(tokens.length), active = alloc(256*4);
-        for (uint32_t i = 0; i < maxB*K; ++i)
-            ((__fp16 *)x.contents)[i] = (__fp16)((int(i*7919 % 101) - 50) / 50.f);
+        auto fill = [&](bool stress) {
+            uint32_t seed = 1234;
+            for (uint32_t i = 0; i < maxB*K; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                float scale = float(1u << (6 + (seed >> 16) % 10));
+                float v = stress ? (int(seed % 4001) - 2000) / scale
+                                 : (int(i*7919 % 101) - 50) / 50.f;
+                ((__fp16 *)x.contents)[i] = (__fp16)v;
+            }
+        };
+        fill(false);
         for (uint32_t i = 0; i < maxB*8; ++i) {
             ((uint32_t *)counts.contents)[i] = 1;
             ((uint32_t *)tokens.contents)[256*i] = i / 8;
@@ -72,28 +82,37 @@ int main(int argc, char **argv) {
         };
         auto reference = library(@"src/kernels.metal");
         auto candidate = argc == 2 ? library([NSString stringWithUTF8String:argv[1]]) : reference;
-        for (uint32_t b : {2u, 3u, 4u, 6u}) {
+        Buffer sums = alloc(maxB * (K / 32) * sizeof(float));
+        for (uint32_t b : {2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
             for (int stage = 0; stage < 3; ++stage) {
                 NSString *name = stage == 0 ? [NSString stringWithFormat:@"gemv_q4_wide_h_b%u", b] :
                                  stage == 1 ? @"moe_verify_gate_up_compact" : @"moe_verify_down_compact";
-                auto pipeline = [&](id<MTLLibrary> lib) {
+                bool reuse = stage == 0 && b >= 5;
+                auto pipeline = [&](id<MTLLibrary> lib, NSString *entry) {
                     NSError *err = nil;
-                    auto fn = [lib newFunctionWithName:name];
-                    require(fn != nil, name.UTF8String);
+                    auto fn = [lib newFunctionWithName:entry];
+                    require(fn != nil, entry.UTF8String);
                     auto p = [dev newComputePipelineStateWithFunction:fn error:&err];
                     require(p != nil, err.localizedDescription.UTF8String);
                     return p;
                 };
-                Pipeline pipes[2] = {pipeline(reference), pipeline(candidate)};
+                NSString *alternate = reuse ? [NSString stringWithFormat:@"gemv_q4_sum_h_b%u", b] : name;
+                Pipeline pipes[2] = {pipeline(reference, name), pipeline(candidate, alternate)};
+                Pipeline sum = reuse ? pipeline(candidate, @"q4_block_sums") : nil;
+                bool compare = reuse || argc == 2;
                 Buffer result = stage == 0 ? y : stage == 1 ? inter : slots;
                 size_t bytes = stage == 0 ? b*N*4 : stage == 1 ? b*8*512*2 : b*8*K*2;
                 std::vector<uint8_t> gold(bytes);
                 std::vector<double> samples[2];
-                for (int i = 0; i < 8; ++i) {
+                float max_error = 0;
+                for (int i = 0; i < (reuse ? 9 : 8); ++i) {
+                    bool stress = i == 8;
+                    if (stress) fill(true);
                     if (NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious)
                         return 2;
-                    for (int j = 0; j < (argc == 2 ? 2 : 1); ++j) {
-                        int which = argc == 2 ? (j ^ (i & 1)) : 0;
+                    for (int j = 0; j < (compare ? 2 : 1); ++j) {
+                        int which = compare ? (j ^ (i & 1)) : 0;
+                        if (which && reuse) memset(result.contents, 0xff, bytes);
                         auto cb = [queue commandBuffer];
                         auto enc = [cb computeCommandEncoder];
                         [enc setComputePipelineState:pipes[which]];
@@ -102,6 +121,14 @@ int main(int argc, char **argv) {
                             int g = r % groups;
                             uint32_t nx = stage == 0 ? N/8 : stage == 1 ? 128 : 256;
                             if (stage == 0) {
+                                if (which && reuse) {
+                                    [enc setComputePipelineState:sum];
+                                    [enc setBuffer:x offset:0 atIndex:0];
+                                    [enc setBuffer:sums offset:0 atIndex:1];
+                                    [enc dispatchThreadgroups:MTLSizeMake(b,1,1) threadsPerThreadgroup:MTLSizeMake(K/32,1,1)];
+                                    [enc setComputePipelineState:pipes[which]];
+                                    [enc setBuffer:sums offset:0 atIndex:8];
+                                }
                                 float scale = 1;
                                 [enc setBuffer:proj offset:g*matrix atIndex:0];
                                 [enc setBuffer:x offset:0 atIndex:1];
@@ -128,15 +155,29 @@ int main(int argc, char **argv) {
                         }
                         [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
                         require(cb.status == MTLCommandBufferStatusCompleted, cb.error.localizedDescription.UTF8String);
-                        if (i == 0 && which == 0) memcpy(gold.data(), result.contents, bytes);
-                        require(!memcmp(gold.data(), result.contents, bytes), name.UTF8String);
-                        if (i) samples[which].push_back((cb.GPUEndTime - cb.GPUStartTime)*1e6/reps);
+                        if ((i == 0 || stress) && which == 0) memcpy(gold.data(), result.contents, bytes);
+                        if (stress) {
+                            for (size_t k = 0; k < bytes / sizeof(float); ++k) {
+                                float ref;
+                                memcpy(&ref, gold.data() + k * sizeof(float), sizeof(float));
+                                float diff = std::fabs(ref - ((float *)result.contents)[k]);
+                                require(diff <= 1e-5f, "Q4 mixed-exponent error");
+                                max_error = std::max(max_error, diff);
+                            }
+                        } else {
+                            require(!memcmp(gold.data(), result.contents, bytes), name.UTF8String);
+                        }
+                        if (i && !stress) samples[which].push_back((cb.GPUEndTime - cb.GPUStartTime)*1e6/reps);
                     }
                 }
                 printf("B=%u %-28s", b, name.UTF8String);
                 for (auto &v : samples) if (!v.empty()) {
                     std::sort(v.begin(), v.end());
                     printf(" %7.2f us", v[v.size()/2]);
+                }
+                if (reuse) {
+                    fill(false);
+                    printf(" mixed-input max diff %.3g", max_error);
                 }
                 puts("");
             }

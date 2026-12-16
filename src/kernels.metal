@@ -4320,9 +4320,21 @@ kernel void moe_verify_down_compact(
     }
 }
 
+// Each block's zero-point correction is identical for all output rows.
+// Keep half4 additions local and accumulate the four terms in FP32.
+kernel void q4_block_sums(device const half4 *x [[buffer(0)]],
+                          device float *sums [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+    #pragma clang fp reassociate(off)
+    float sx = 0.0f;
+    for (uint g = 0; g < 4; ++g)
+        sx += float(dot(half4(1.0h), x[i * 8 + g] + x[i * 8 + g + 4]));
+    sums[i] = sx;
+}
+
 // L1-Resident Half4 2-Row-Wide Q4_0 Multi-Token GEMV (B = 2..8)!
 // Preloads 16B Q4 weights into registers ONCE, then loops outer-t -> only 3 scalar block accumulators (ZERO spills up to B=8!)
-template<uint TB>
+template<uint TB, bool precomputed>
 kernel void gemv_q4_0_wide_h_t(
     device const uint8_t *W          [[buffer(0)]],
     device const half    *X          [[buffer(1)]], // [TB, in_stride] FP16 (fits 100% in M5 L1!)
@@ -4332,6 +4344,7 @@ kernel void gemv_q4_0_wide_h_t(
     constant float       &scale      [[buffer(5)]],
     constant uint        &in_stride  [[buffer(6)]],
     constant uint        &out_stride [[buffer(7)]],
+    device const float *sums         [[buffer(8)]],
     uint tgid                        [[threadgroup_position_in_grid]],
     uint simd_lane                   [[thread_index_in_simdgroup]],
     uint simd_id                     [[simdgroup_index_in_threadgroup]])
@@ -4363,11 +4376,11 @@ kernel void gemv_q4_0_wide_h_t(
         #pragma clang loop unroll(full)
         for (uint t = 0; t < TB; ++t) {
             device const half4 *xb = (device const half4 *)(X + t * in_stride + k_off);
-            float sq0 = 0.0f, sq1 = 0.0f, sx = 0.0f;
+            float sq0 = 0.0f, sq1 = 0.0f, sx = precomputed ? sums[t * nb + b] : 0.0f;
             #pragma clang loop unroll(full)
             for (uint g = 0; g < 4; ++g) {
                 half4 xl = xb[g], xh = xb[g + 4];
-                sx += float(dot(half4(1.0h), xl + xh));
+                if (!precomputed) sx += float(dot(half4(1.0h), xl + xh));
                 uchar4 a0 = uchar4(q0[g]);
                 sq0 += float(dot(half4(a0 & uchar4(15u)), xl)) + float(dot(half4(a0 >> uchar4(4u)), xh));
                 uchar4 a1 = uchar4(q1[g]);
@@ -4388,12 +4401,13 @@ kernel void gemv_q4_0_wide_h_t(
     }
 }
 
-template [[host_name("gemv_q4_wide_h_b2")]] kernel void gemv_q4_0_wide_h_t<2>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
-template [[host_name("gemv_q4_wide_h_b3")]] kernel void gemv_q4_0_wide_h_t<3>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
-template [[host_name("gemv_q4_wide_h_b4")]] kernel void gemv_q4_0_wide_h_t<4>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
-template [[host_name("gemv_q4_wide_h_b5")]] kernel void gemv_q4_0_wide_h_t<5>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
+template [[host_name("gemv_q4_wide_h_b2")]] kernel void gemv_q4_0_wide_h_t<2, false>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, device const float*, uint, uint, uint);
+template [[host_name("gemv_q4_wide_h_b3")]] kernel void gemv_q4_0_wide_h_t<3, false>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, device const float*, uint, uint, uint);
+template [[host_name("gemv_q4_wide_h_b4")]] kernel void gemv_q4_0_wide_h_t<4, false>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, device const float*, uint, uint, uint);
+template [[host_name("gemv_q4_wide_h_b5")]] kernel void gemv_q4_0_wide_h_t<5, false>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, device const float*, uint, uint, uint);
+template [[host_name("gemv_q4_sum_h_b5")]] kernel void gemv_q4_0_wide_h_t<5, true>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, device const float*, uint, uint, uint);
 
-// Full-Occupancy 1-Row-Per-Simdgroup Half4 Q4_0 Multi-Token GEMV for B = 6..12!
+// Full-Occupancy 1-Row-Per-Simdgroup Half4 Q4_0 Multi-Token GEMV for B = 9..12!
 // Halves register pressure vs 2-row kernel -> ZERO register spills & 2x occupancy at B = 6..12!
 template<uint TB>
 kernel void gemv_q4_0_h1_t(
@@ -4447,9 +4461,12 @@ kernel void gemv_q4_0_h1_t(
     }
 }
 
-template [[host_name("gemv_q4_wide_h_b6")]] kernel void gemv_q4_0_wide_h_t<6>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
-template [[host_name("gemv_q4_wide_h_b7")]] kernel void gemv_q4_0_wide_h_t<7>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
-template [[host_name("gemv_q4_wide_h_b8")]] kernel void gemv_q4_0_wide_h_t<8>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
+template [[host_name("gemv_q4_wide_h_b6")]] kernel void gemv_q4_0_wide_h_t<6, false>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, device const float*, uint, uint, uint);
+template [[host_name("gemv_q4_sum_h_b6")]] kernel void gemv_q4_0_wide_h_t<6, true>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, device const float*, uint, uint, uint);
+template [[host_name("gemv_q4_wide_h_b7")]] kernel void gemv_q4_0_wide_h_t<7, false>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, device const float*, uint, uint, uint);
+template [[host_name("gemv_q4_sum_h_b7")]] kernel void gemv_q4_0_wide_h_t<7, true>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, device const float*, uint, uint, uint);
+template [[host_name("gemv_q4_wide_h_b8")]] kernel void gemv_q4_0_wide_h_t<8, false>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, device const float*, uint, uint, uint);
+template [[host_name("gemv_q4_sum_h_b8")]] kernel void gemv_q4_0_wide_h_t<8, true>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, device const float*, uint, uint, uint);
 template [[host_name("gemv_q4_wide_h_b9")]] kernel void gemv_q4_0_h1_t<9>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
 template [[host_name("gemv_q4_wide_h_b10")]] kernel void gemv_q4_0_h1_t<10>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
 template [[host_name("gemv_q4_wide_h_b11")]] kernel void gemv_q4_0_h1_t<11>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);

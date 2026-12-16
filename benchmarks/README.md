@@ -1,15 +1,25 @@
 # Measuring decode on a shared Mac
 
 Run from the repository root after packing the weights. `make bench-verify`
-loads 216 MiB of real projection and expert weights instead of touching all
-40 layers. It measures GPU microseconds per dispatch for batches of 2, 3, 4
-and 6, using disjoint experts for each token. It cannot measure generation
+loads 270 MiB of real projection and expert weights instead of touching all
+40 layers. It measures GPU microseconds per operation for batches of 2 through 8,
+using disjoint experts for each token. It cannot measure generation
 speed or acceptance rates.
 
+For Q4 batches of 5 through 8 the two columns compare inline zero-point
+sums with a separate reduction followed by GEMV. Timing includes both
+dispatches in the second column. A separate untimed trial uses mixed
+exponents and checks that the maximum absolute error stays below 1e-5.
+Splitting the reduction can change floating-point rounding. The engine
+limits reuse to the final greedy vocabulary projection and repeats that
+projection with inline sums if any top-two margin is at most 0.001.
+Earlier layers and sampling retain the original reduction.
+
 To compare two shader files, use `make bench-verify CANDIDATE=/path/to/kernels.metal`.
-The first column is the current source and the second is the candidate.
+The first column uses the current source and the second uses the candidate,
+with the same inline versus precomputed distinction for Q4 batches 5–8.
 The harness alternates order, discards the first pair, reports the median of
-seven timings and checks the final output of each 16-dispatch run byte for byte.
+seven timings and checks the final output of each 16-operation run byte for byte.
 The projection uses rows of the output matrix with the same shape as the
 GDN input projection.
 

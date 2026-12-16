@@ -204,6 +204,8 @@ struct q4_engine {
     id<MTLComputePipelineState> pso_moe_v_gu;
     id<MTLComputePipelineState> pso_moe_v_dn;
     id<MTLComputePipelineState> pso_gemv_q4_wh_b[13];
+    id<MTLComputePipelineState> pso_q4_sums, pso_q4_sum_b[9];
+    id<MTLBuffer> q4_sums;
     id<MTLComputePipelineState> pso_moe_buckets_c;
     id<MTLComputePipelineState> pso_moe_v_gu_c;
     id<MTLComputePipelineState> pso_moe_v_dn_c;
@@ -761,6 +763,8 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
             e->pso_gemv_q8_wk_b[b]   = make_pso(e->dev, e->lib, [NSString stringWithFormat:@"gemv_q8_0_wk_b%d", b]);
         }
         for (int b = 2; b <= 12; ++b) {
+            if (b >= 5 && b <= 8)
+                e->pso_q4_sum_b[b] = make_pso(e->dev, e->lib, [NSString stringWithFormat:@"gemv_q4_sum_h_b%d", b]);
             e->pso_gemv_q4_wh_b[b]   = make_pso(e->dev, e->lib, [NSString stringWithFormat:@"gemv_q4_wide_h_b%d", b]);
             e->pso_gemv_q8_wk_h[b]   = make_pso(e->dev, e->lib, [NSString stringWithFormat:@"gemv_q8_wk_h_b%d", b]);
             e->pso_hc_up_q4_b[b]     = make_pso(e->dev, e->lib, [NSString stringWithFormat:@"hc_up_q4_b%d", b]);
@@ -1008,6 +1012,8 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         e->b_emb        = alloc_shared(e->dev, MAX_B * Q4_HIDDEN * 4);
         e->b_res_hc     = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 4);
         e->b_xn         = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 2);
+        e->pso_q4_sums = make_pso(e->dev, e->lib, @"q4_block_sums");
+        e->q4_sums = alloc_shared(e->dev, 8 * (Q4_HIDDEN / 32) * sizeof(float));
         e->b_f16_tmp    = alloc_shared(e->dev, MAX_B * Q4_HC_DIM * 2);
         e->b_hc_lo_inj  = alloc_shared(e->dev, MAX_B * (Q4_HC_LOWRANK + Q4_HC_COUNT) * 4);
         e->b_cur        = alloc_shared(e->dev, MAX_B * Q4_HIDDEN * 4);
@@ -3029,9 +3035,17 @@ static inline void encode_f32_to_f16_v4(q4_engine_t *e, id<MTLComputeCommandEnco
 static inline void encode_gemv_q4_wide_h(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
                                          const TensorRef &W, id<MTLBuffer> X_f16, uint32_t in_stride,
                                          id<MTLBuffer> Y, uint32_t out_stride,
-                                         uint32_t B, uint32_t K, uint32_t N, float scale, NSUInteger y_offset = 0) {
+                                         uint32_t B, uint32_t K, uint32_t N, float scale, NSUInteger y_offset = 0,
+                                         bool reuse = false) {
     uint32_t n_tg = (B <= 8) ? ((N + 7) / 8) : ((N + 3) / 4);
-    [enc setComputePipelineState:e->pso_gemv_q4_wh_b[B]];
+    if (reuse) {
+        [enc setComputePipelineState:e->pso_q4_sums];
+        [enc setBuffer:X_f16 offset:0 atIndex:0];
+        [enc setBuffer:e->q4_sums offset:0 atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(K / 32, 1, 1)];
+    }
+    [enc setComputePipelineState:(reuse ? e->pso_q4_sum_b[B] : e->pso_gemv_q4_wh_b[B])];
+    if (reuse) [enc setBuffer:e->q4_sums offset:0 atIndex:8];
     [enc setBuffer:W.buf offset:W.offset atIndex:0];
     [enc setBuffer:X_f16 offset:0        atIndex:1];
     [enc setBuffer:Y     offset:y_offset        atIndex:2];
@@ -3304,11 +3318,11 @@ static void flush_recurrent(q4_engine_t *e) {
 }
 
 static void encode_verify_head(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
-                               uint32_t B, bool shortened) {
+                               uint32_t B, bool shortened, bool reuse = false) {
     uint32_t stride = shortened ? fast_prefix + e->vocab_blocks.size() * vocab_block_size +
                                   (Q4_VOCAB_SIZE - control_start) : Q4_VOCAB_SIZE;
     encode_gemv_q4_wide_h(e, enc, e->output_w, e->b_f16_tmp, Q4_HIDDEN, e->b_logits,
-                          stride, B, Q4_HIDDEN, shortened ? fast_prefix : Q4_VOCAB_SIZE, 1.f);
+                          stride, B, Q4_HIDDEN, shortened ? fast_prefix : Q4_VOCAB_SIZE, 1.f, 0, reuse);
     if (shortened) {
         uint32_t offset = fast_prefix;
         auto append = [&](int base, int rows) {
@@ -3343,7 +3357,7 @@ static void restore_vocab_ids(q4_engine_t *e, int n) {
 static void run_target_verify_batch(q4_engine_t *e, const int32_t *vtoks, int B,
                                     int start_pos, int32_t prev1, int32_t prev2,
                                     bool engram_preloaded = false, bool emb_preloaded = false,
-                                    bool shortened = false) {
+                                    bool shortened = false, bool greedy = false) {
     if (!emb_preloaded) embed_lookup_batch(&e->engram, vtoks, B, (float *)e->b_emb.contents);
     bool fast_reg = (B >= 2 && B <= 12);
 
@@ -3375,9 +3389,12 @@ static void run_target_verify_batch(q4_engine_t *e, const int32_t *vtoks, int B,
         else          encode_layer_batch(e, enc, il, (uint32_t)start_pos, (uint32_t)B, attn_ready, next_norm, true, &cb);
     }
 
+    // A rounding change in the recurrent path can affect all later tokens.
+    // Only share the sums for the final greedy projection.
+    bool reuse = greedy && B >= 5 && B <= 8;
     if (fast_reg) {
         encode_hc_mix_verify_fast(e, enc, e->output_hc_norm, e->output_hc_down, e->output_hc_up, (uint32_t)B, true, false);
-        encode_verify_head(e, enc, B, shortened);
+        encode_verify_head(e, enc, B, shortened, reuse);
     } else {
         encode_hc_mix_batch(e, enc, e->output_hc_norm, e->output_hc_down, e->output_hc_up, (uint32_t)B, true, false);
         encode_gemm_nax_f16(e, enc, e->output_w, e->b_f16_tmp, Q4_HIDDEN,
@@ -3388,6 +3405,20 @@ static void run_target_verify_batch(q4_engine_t *e, const int32_t *vtoks, int B,
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    if (reuse) {
+        // Re-evaluate close decisions with the original reduction order.
+        const float *margin = (const float *)e->b_argmax_margin.contents;
+        for (int i = 0; i < B; ++i) {
+            if (margin[i] > 1e-3f) continue;
+            cb = [e->queue commandBuffer];
+            enc = [cb computeCommandEncoder];
+            encode_verify_head(e, enc, B, shortened);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            break;
+        }
+    }
     if (fast_reg && shortened) restore_vocab_ids(e, B);
 }
 
@@ -3607,7 +3638,7 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
         bool greedy = params->temperature <= 1e-5f || params->top_k == 1;
         bool shortened = e->fast_vocab && greedy && B <= Q4_SPEC_FAST_B &&
                          can_shorten_vocab(e, vtoks, B);
-        run_target_verify_batch(e, vtoks, B, pos, p1, p2, engram_preloaded, emb_preloaded, shortened);
+        run_target_verify_batch(e, vtoks, B, pos, p1, p2, engram_preloaded, emb_preloaded, shortened, greedy);
         double tv1 = eng_now_ms();
         if (stats) stats->verify_ms += (tv1 - tv0);
 
