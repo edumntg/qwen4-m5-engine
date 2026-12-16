@@ -51,6 +51,43 @@ static void stage_layer(q4_engine_t *e, int layer, id<MTLBuffer> arena) {
     check(cursor != 0, "Missing layer tensors");
 }
 
+// Exercise the same head as production with unsorted and duplicate prompt
+// blocks. A shortened vocabulary may change the winner, but every included
+// logit must be identical to the dense reference at its original ID.
+static void check_short_head(q4_engine_t *e, uint32_t rows) {
+    auto logits = (const float *)e->b_logits.contents;
+    std::vector<float> full(logits, logits + rows * Q4_VOCAB_SIZE);
+    const int32_t prompt[] = {210000, fast_prefix + 1, 210001, Q4_EOS_TOKEN_ID};
+    include_prompt_blocks(e, prompt, 4);
+    check(e->vocab_blocks.size() == 2 && can_shorten_vocab(e, prompt, 4), "Prompt blocks");
+    const int32_t absent = fast_prefix + vocab_block_size;
+    check(!can_shorten_vocab(e, &absent, 1), "Missing draft block");
+    auto cb = [e->queue commandBuffer];
+    auto enc = [cb computeCommandEncoder];
+    encode_verify_head(e, enc, rows, true);
+    submit(cb, enc);
+    std::vector<int32_t> original;
+    for (int id = 0; id < Q4_VOCAB_SIZE; ++id)
+        if (id < fast_prefix || id >= control_start || id / 256 == 210000 / 256 ||
+            id / 256 == fast_prefix / 256) original.push_back(id);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (size_t j = 0; j < original.size(); ++j)
+            check(logits[r*original.size()+j] == full[r*Q4_VOCAB_SIZE+original[j]], "Packed logit mismatch");
+    }
+    auto ids = (int32_t *)e->b_argmax_out.contents;
+    for (int id : {fast_prefix-1, fast_prefix+1, 210000, Q4_EOS_TOKEN_ID, Q4_PAD_TOKEN_ID, Q4_VOCAB_SIZE-1}) {
+        ids[0] = std::lower_bound(original.begin(), original.end(), id) - original.begin();
+        restore_vocab_ids(e, 1);
+        check(ids[0] == id, "Packed ID mismatch");
+    }
+    for (int j = 0; j <= max_vocab_blocks; ++j) {
+        int32_t id = fast_prefix + j*vocab_block_size;
+        include_prompt_blocks(e, &id, 1);
+    }
+    check(!can_shorten_vocab(e, prompt, 4), "Expected full-vocabulary fallback");
+    e->vocab_blocks.clear();
+}
+
 static void profile(q4_engine_t *e, const int32_t *tokens, int n) {
     // The last eight tokens are a fixed continuation. Every pass starts from
     // the same recurrent state. The prefill pass advances it once per layer.
@@ -151,9 +188,7 @@ static void profile(q4_engine_t *e, const int32_t *tokens, int n) {
         auto cb = [e->queue commandBuffer];
         auto enc = [cb computeCommandEncoder];
         encode_hc_mix_verify_fast(e, enc, e->output_hc_norm, e->output_hc_down, e->output_hc_up, p.rows, true, false);
-        encode_gemv_q4_wide_h(e, enc, e->output_w, e->b_f16_tmp, Q4_HIDDEN, e->b_logits,
-                              Q4_VOCAB_SIZE, p.rows, Q4_HIDDEN, Q4_VOCAB_SIZE, 1.f);
-        encode_gpu_argmax_batch(e, enc, e->b_logits, p.rows);
+        encode_verify_head(e, enc, p.rows, false);
         p.head = submit(cb, enc);
         auto ids = (const int32_t *)e->b_argmax_out.contents;
         if (i == last) memcpy(reference, ids, sizeof(reference));
@@ -161,7 +196,9 @@ static void profile(q4_engine_t *e, const int32_t *tokens, int n) {
         for (unsigned j = 0; j < p.rows; ++j) printf(" %d", ids[j]);
         puts("");
         check(!memcmp(ids, reference, p.rows * sizeof(int32_t)), "Inconsistent greedy prefix across batch sizes");
+        check_short_head(e, p.rows);
     }
+    puts("Reduced head matched all retained logits and control IDs.");
 }
 
 int main(int argc, char **argv) {

@@ -170,6 +170,8 @@ struct q4_engine {
     id<MTLComputePipelineState> pso_mtp_screen, pso_mtp_pick, pso_mtp_rerank;
     id<MTLBuffer> mtp_candidates;
     bool mtp_screen = true;
+    bool fast_vocab = false;
+    std::vector<int> vocab_blocks;
 
     // Zero-SRAM, zero-spill compile-time-unrolled B = 2..12 verify pipelines
     id<MTLComputePipelineState> pso_gemv_q4_b[9];
@@ -1092,6 +1094,7 @@ void q4_engine_destroy(q4_engine_t *e) {
 
 void q4_engine_reset(q4_engine_t *e) {
     e->pending_conv = e->pending_delta = 0;
+    e->vocab_blocks.clear();
     e->copy_inputs.clear();
     e->copy_end = 0;
     e->mtp_pend_cnt = 0;
@@ -2004,6 +2007,40 @@ static inline void update_mtp_draft_vocab(q4_engine_t *e, const int32_t *tokens,
     e->mtp_draft_vocab = (hi * 10 > n) ? Q4_VOCAB_SIZE : 65536u;
 }
 
+// Optional approximation for short greedy verify batches. Preserve the
+// control-token range, including both ways of terminating a response.
+constexpr int fast_prefix = 131072;
+constexpr int control_start = Q4_VOCAB_SIZE - 512;
+constexpr int vocab_block_size = 256;
+constexpr int max_vocab_blocks = 8;
+static_assert(Q4_EOS_TOKEN_ID >= control_start && Q4_PAD_TOKEN_ID >= control_start);
+static_assert(control_start % vocab_block_size == 0 && fast_prefix % vocab_block_size == 0);
+
+static void include_prompt_blocks(q4_engine_t *e, const int32_t *ids, int n) {
+    auto &blocks = e->vocab_blocks;
+    for (int i = 0; i < n && blocks.size() <= max_vocab_blocks; ++i) {
+        if (ids[i] < fast_prefix || ids[i] >= control_start) continue;
+        int base = ids[i] / vocab_block_size * vocab_block_size;
+        auto pos = std::lower_bound(blocks.begin(), blocks.end(), base);
+        if (pos == blocks.end() || *pos != base) blocks.insert(pos, base);
+    }
+}
+
+static bool can_shorten_vocab(const q4_engine_t *e, const int32_t *ids, int n) {
+    const auto &blocks = e->vocab_blocks;
+    if (blocks.size() > max_vocab_blocks) return false;
+    for (int i = 0; i < n; ++i) {
+        if (ids[i] < fast_prefix || ids[i] >= control_start) continue;
+        int base = ids[i] / vocab_block_size * vocab_block_size;
+        if (!std::binary_search(blocks.begin(), blocks.end(), base)) return false;
+    }
+    return true;
+}
+
+void q4_engine_enable_fast_vocab(q4_engine_t *e) {
+    e->fast_vocab = true;
+}
+
 void q4_engine_enable_copy(q4_engine_t *e) {
     e->copy_enabled = true;
 }
@@ -2018,6 +2055,7 @@ const float *q4_engine_prefill(q4_engine_t *e,
         run_mtp_kv_batch(e, e->mtp_pend_cnt, e->mtp_pend_start);
         e->mtp_pend_cnt = 0;
     }
+    if (e->fast_vocab) include_prompt_blocks(e, tokens, n_tokens);
     update_mtp_draft_vocab(e, tokens, n_tokens);
     // Bound the input cache to 32 MiB for the current prefill only.
     int cached = e->copy_enabled && n_tokens >= 32 ? (n_tokens < 2048 ? n_tokens : 2048) : 0;
@@ -2858,12 +2896,12 @@ static inline void encode_f32_to_f16_v4(q4_engine_t *e, id<MTLComputeCommandEnco
 static inline void encode_gemv_q4_wide_h(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
                                          const TensorRef &W, id<MTLBuffer> X_f16, uint32_t in_stride,
                                          id<MTLBuffer> Y, uint32_t out_stride,
-                                         uint32_t B, uint32_t K, uint32_t N, float scale) {
+                                         uint32_t B, uint32_t K, uint32_t N, float scale, NSUInteger y_offset = 0) {
     uint32_t n_tg = (B <= 8) ? ((N + 7) / 8) : ((N + 3) / 4);
     [enc setComputePipelineState:e->pso_gemv_q4_wh_b[B]];
     [enc setBuffer:W.buf offset:W.offset atIndex:0];
     [enc setBuffer:X_f16 offset:0        atIndex:1];
-    [enc setBuffer:Y     offset:0        atIndex:2];
+    [enc setBuffer:Y     offset:y_offset        atIndex:2];
     [enc setBytes:&K          length:4 atIndex:3];
     [enc setBytes:&N          length:4 atIndex:4];
     [enc setBytes:&scale      length:4 atIndex:5];
@@ -3130,12 +3168,47 @@ static void flush_recurrent(q4_engine_t *e) {
     [cb waitUntilCompleted];
 }
 
+static void encode_verify_head(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
+                               uint32_t B, bool shortened) {
+    uint32_t stride = shortened ? fast_prefix + e->vocab_blocks.size() * vocab_block_size +
+                                  (Q4_VOCAB_SIZE - control_start) : Q4_VOCAB_SIZE;
+    encode_gemv_q4_wide_h(e, enc, e->output_w, e->b_f16_tmp, Q4_HIDDEN, e->b_logits,
+                          stride, B, Q4_HIDDEN, shortened ? fast_prefix : Q4_VOCAB_SIZE, 1.f);
+    if (shortened) {
+        uint32_t offset = fast_prefix;
+        auto append = [&](int base, int rows) {
+            TensorRef weights = e->output_w;
+            weights.offset += (size_t)base * (Q4_HIDDEN / 32) * sizeof(m5_block_q4_0);
+            encode_gemv_q4_wide_h(e, enc, weights, e->b_f16_tmp, Q4_HIDDEN, e->b_logits,
+                                  stride, B, Q4_HIDDEN, rows, 1.f, offset * sizeof(float));
+            offset += rows;
+        };
+        for (int base : e->vocab_blocks) append(base, vocab_block_size);
+        append(control_start, Q4_VOCAB_SIZE - control_start);
+    }
+    encode_gpu_argmax_batch_n(e, enc, e->b_logits, B, stride);
+}
+
+static void restore_vocab_ids(q4_engine_t *e, int n) {
+    auto ids = (int32_t *)e->b_argmax_out.contents;
+    int controls = fast_prefix + e->vocab_blocks.size() * vocab_block_size;
+    for (int i = 0; i < n; ++i) {
+        if (ids[i] < fast_prefix) continue;
+        if (ids[i] >= controls) ids[i] += control_start - controls;
+        else {
+            int off = ids[i] - fast_prefix;
+            ids[i] = e->vocab_blocks[off / vocab_block_size] + off % vocab_block_size;
+        }
+    }
+}
+
 // Run ONE non-destructive batched verification pass of B (2..Q4_SPEC_MAX_B) tokens!
 // When engram_preloaded == true, b_ple_emb is ALREADY filled (overlapped with MTP drafting!) ->
 // encodes ALL 40 layers + LM Head + Argmax into ONE SINGLE GPU command buffer (zero inter-CB stall!).
 static void run_target_verify_batch(q4_engine_t *e, const int32_t *vtoks, int B,
                                     int start_pos, int32_t prev1, int32_t prev2,
-                                    bool engram_preloaded = false, bool emb_preloaded = false) {
+                                    bool engram_preloaded = false, bool emb_preloaded = false,
+                                    bool shortened = false) {
     if (!emb_preloaded) embed_lookup_batch(&e->engram, vtoks, B, (float *)e->b_emb.contents);
     bool fast_reg = (B >= 2 && B <= 12);
 
@@ -3169,19 +3242,18 @@ static void run_target_verify_batch(q4_engine_t *e, const int32_t *vtoks, int B,
 
     if (fast_reg) {
         encode_hc_mix_verify_fast(e, enc, e->output_hc_norm, e->output_hc_down, e->output_hc_up, (uint32_t)B, true, false);
-        encode_gemv_q4_wide_h(e, enc, e->output_w, e->b_f16_tmp, Q4_HIDDEN, e->b_logits, Q4_VOCAB_SIZE,
-                              (uint32_t)B, Q4_HIDDEN, Q4_VOCAB_SIZE, 1.0f);
+        encode_verify_head(e, enc, B, shortened);
     } else {
         encode_hc_mix_batch(e, enc, e->output_hc_norm, e->output_hc_down, e->output_hc_up, (uint32_t)B, true, false);
         encode_gemm_nax_f16(e, enc, e->output_w, e->b_f16_tmp, Q4_HIDDEN,
                             e->b_logits, Q4_VOCAB_SIZE, (uint32_t)B, Q4_HIDDEN, Q4_VOCAB_SIZE, 1.0f);
+        encode_gpu_argmax_batch(e, enc, e->b_logits, (uint32_t)B);
     }
-
-    encode_gpu_argmax_batch(e, enc, e->b_logits, (uint32_t)B);
 
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    if (fast_reg && shortened) restore_vocab_ids(e, B);
 }
 
 static void commit_verified_states(q4_engine_t *e, int n_keep, int B, bool defer = false) {
@@ -3397,12 +3469,14 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
 
         double tv0 = eng_now_ms();
         e->count_routes = stats && stats->count_routes && B <= Q4_SPEC_FAST_B;
-        run_target_verify_batch(e, vtoks, B, pos, p1, p2, engram_preloaded, emb_preloaded);
+        bool greedy = params->temperature <= 1e-5f || params->top_k == 1;
+        bool shortened = e->fast_vocab && greedy && B <= Q4_SPEC_FAST_B &&
+                         can_shorten_vocab(e, vtoks, B);
+        run_target_verify_batch(e, vtoks, B, pos, p1, p2, engram_preloaded, emb_preloaded, shortened);
         double tv1 = eng_now_ms();
         if (stats) stats->verify_ms += (tv1 - tv0);
 
-        // 3. Exact Lossless Acceptance Check
-        bool greedy = (params->temperature <= 1e-5f || params->top_k == 1);
+        // 3. Compare drafts to the selected target head.
         const int32_t *gids = (const int32_t *)e->b_argmax_out.contents;
         const float   *blog = (const float   *)e->b_logits.contents;
 

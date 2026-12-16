@@ -39,12 +39,37 @@ and all of the first 512 token IDs with all 2,048 channels. Keeping the
 lowest IDs helps preserve punctuation and whitespace in code.
 
 This changes which tokens the draft model proposes and may change its
-confidence margin. The target still checks every proposal against all
+confidence margin. With the default settings the target checks every proposal against all
 248,320 rows. Use `--mtp-dense` to compare with the previous Q4 proposal
 head. The numbers in the original performance table predate this change.
 To compare the phases on a machine with sufficient free memory, use
 `--profile-spec` with and without `--mtp-dense`. See the
 [benchmark notes](benchmarks/README.md) for resource limits.
+
+## Experimental reduced target vocabulary
+
+`--fast-vocab` is opt-in and **can change greedy output**. It scores the
+first 131,072 rows, the last 512 rows (including end-of-turn tokens), and
+up to eight additional blocks of 256 rows containing prompt tokens.
+It falls back to full scoring when the prompt needs more blocks, when
+a verification input falls outside the selected rows, or when the batch
+has more than 12 inputs. Prefill, single-token decode and non-greedy
+sampling still use the full target vocabulary. This option does not
+reduce the model's resident weight allocation.
+
+For a separate comparison on a Mac with enough available memory, run
+
+```sh
+./build/bench_guard ./build/qwen4_m5 --bench -n 96 -t 0 --fast-vocab
+```
+
+In a staged replay of 45 verification batches for the technical prompt,
+all 95 greedy predictions matched the saved v11 sequence. The combined GPU
+time of the output mixer, projection and argmax was 58.7 ms with the option
+and 109.8 ms with the full vocabulary. These timings exclude drafting and
+the transformer layers. Other prompts, particularly multilingual tasks,
+can need tokens outside the selected rows. Leave the flag off when exact
+greedy decoding is required.
 
 ## Verified prompt copying on M5
 

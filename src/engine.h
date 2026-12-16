@@ -91,10 +91,12 @@ void q4_engine_set_mtp_config(q4_engine_t *eng, int pos_offset, int use_q2_lm, f
 void q4_engine_set_mtp_screen(q4_engine_t *eng, int enable);
 void q4_engine_set_mtp_vocab(q4_engine_t *eng, uint32_t draft_vocab);
 
+// Experimental approximation. Enable before prefill, for greedy verification only.
+void q4_engine_enable_fast_vocab(q4_engine_t *eng);
 // Enable long verified prompt copies in hybrid mode before prefill.
 void q4_engine_enable_copy(q4_engine_t *eng);
 
-// Run ONE lossless speculative step starting at sequence position `pos`.
+// Run one speculative step (lossless with the default full target vocabulary) starting at sequence position `pos`.
 // `history[0..pos]` holds all sequence tokens up to and including the newly accepted token
 // `history[pos]` that has NOT yet been fed through the target model.
 // `mode`: 0 = n-gram lookup only, 1 = native Qwen4 MTP only, 2 = hybrid (n-gram + MTP).
