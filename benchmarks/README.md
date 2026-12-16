@@ -88,3 +88,19 @@ omit the flag for speed comparisons.
 
 These counts describe the selected weights. Actual memory traffic also
 depends on cache hits and how often a kernel reloads a shared expert.
+
+### Hybrid draft length
+
+A suffix match of four or five tokens now proposes at most three tokens
+in hybrid mode. This keeps the verification batch at four rows or fewer.
+If the copied phrase continues, a match of at least six tokens still
+permits seven proposals. Pure n-gram mode and long copy mode retain their
+previous caps.
+
+On a staged replay of the 95 decode positions from the open-ended technical
+prompt, this reduced the rows verified from 148 to 140 across 45 batches.
+Distinct layer-expert pairs used exclusively for rejected rows fell from
+7,989 to 7,114. All 95 greedy predictions agreed with the saved v11 IDs
+in both runs. This replay used previously captured hidden states for draft
+generation and loaded target weights layer by layer. It does not measure
+end-to-end throughput.

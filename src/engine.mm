@@ -2748,8 +2748,9 @@ static int verify_sample_token(const float *logits, int32_t draft_tok,
 
 // Zero-cost n-gram suffix lookup over prompt + generated history[0..pos]
 // Searches up to 16-gram suffixes for exact disambiguation on structured text/code/JSON,
-// and adapts draft cap to match length (n>=6 -> up to 11, n=4..5 -> up to 7, n=3 -> up to 4).
-static int draft_ngram_lookup(const int32_t *history, int pos, int min_n, int max_draft, int32_t *drafts, int *match_end = NULL) {
+// Hybrid uses a smaller cap for matches of four or five tokens.
+static int draft_ngram_lookup(const int32_t *history, int pos, int min_n, int max_draft,
+                              int32_t *drafts, int *match_end = NULL, int short_cap = 7) {
     if (pos < min_n || max_draft <= 0) return 0;
     int max_n = 16;
     if (max_n > pos) max_n = pos;
@@ -2762,7 +2763,7 @@ static int draft_ngram_lookup(const int32_t *history, int pos, int min_n, int ma
             }
             if (match && i + 1 <= pos) {
                 int avail = pos - i;
-                int cap = (n >= 6) ? max_draft : ((n >= 4) ? 7 : 4);
+                int cap = (n >= 6) ? max_draft : ((n >= 4) ? short_cap : 4);
                 if (cap > max_draft) cap = max_draft;
                 int cnt = (avail > cap) ? cap : avail;
                 for (int j = 0; j < cnt; ++j) drafts[j] = history[i + 1 + j];
@@ -3236,7 +3237,9 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
             K = draft_ngram_lookup(history, pos, 2, max_draft, drafts);
             if (K > 0 && stats) stats->n_ngram_steps++;
         } else if (max_draft > 0 && mode == 2) {
-            // Hybrid: try exact (n>=4 -> up to 7 FREE draft tokens, stays in peak B=8 FastReg ceiling!)
+            // Short repeated phrases often diverge immediately. Keep the
+            // first check at B <= 4. A continued match reaches n >= 6 on
+            // the next step and can then use the larger B <= 8 check.
             int ng_max = 7;
             if (ng_max > Q4_SPEC_MAX_DRAFT) ng_max = Q4_SPEC_MAX_DRAFT;
             if (pos + ng_max + 1 >= e->max_ctx) ng_max = e->max_ctx - pos - 2;
@@ -3261,7 +3264,7 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
                     break;
                 }
             }
-            if (!K) K = draft_ngram_lookup(history, pos, 4, ng_max, drafts, &match_end);
+            if (!K) K = draft_ngram_lookup(history, pos, 4, ng_max, drafts, &match_end, 3);
             if (K > 0 && stats) stats->n_ngram_steps++;
         }
 
