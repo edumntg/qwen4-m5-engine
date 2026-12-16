@@ -34,6 +34,10 @@ typedef struct {
 // Create & load the bare-metal M5 engine from a packed model directory
 // containing qwen4_core.m5bin, qwen4_engram.bin, and qwen4_embed.bin.
 q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path, int max_ctx);
+// Optional bounded Q2 expert cache for memory-constrained systems.
+q4_engine_t *q4_engine_create_cached(const char *model_dir, const char *metal_src_path,
+                                      int max_ctx, int slots);
+void q4_engine_cache_stats(q4_engine_t *eng, uint64_t *loads, uint64_t *requests, double *ms);
 void         q4_engine_destroy(q4_engine_t *eng);
 
 // Reset recurrent DeltaNet states, PLE conv history, and QSA KV cache for a fresh conversation.

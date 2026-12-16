@@ -7,6 +7,7 @@
 
 #include "engine.h"
 #include "expert_stats.h"
+#include "expert_cache.h"
 #include "m5_format.h"
 #include "engram.h"
 
@@ -90,7 +91,20 @@ struct LayerWeights {
     TensorRef ffn_down_shexp;
 };
 
+constexpr size_t expert_bytes = (Q4_HIDDEN * Q4_MOE_INTER / 128) * sizeof(m5_block_q2_g128);
+
+struct CachedLayer {
+    ExpertCache map;
+    uint64_t offset[3] = {};
+    id<MTLBuffer> weights;
+};
+
 struct q4_engine {
+    int cache_slots = 0;
+    CachedLayer *cached = nullptr;
+    id<MTLBuffer> overflow;
+    uint64_t cache_loads = 0, cache_requests = 0;
+    double cache_io_ms = 0;
     id<MTLDevice>       dev;
     id<MTLCommandQueue> queue;
     id<MTLLibrary>      lib;
@@ -628,7 +642,7 @@ static void bind_mtp_tensor(q4_engine_t *e, const char *name, const TensorRef &r
 // The layer profiler streams large weights from disk into a shared arena.
 // Only this private loader can construct an engine with staged weights.
 static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_path, int max_ctx,
-                                bool (*stage)(const m5_tensor_entry_t &)) {
+                                bool (*stage)(const m5_tensor_entry_t &), int cache_slots = 0) {
     @autoreleasepool {
         q4_engine_t *e = new q4_engine{};
         e->core_fd = e->mtp_fd = -1;
@@ -797,7 +811,11 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         }
         const m5_tensor_entry_t *entries = (const m5_tensor_entry_t *)((const uint8_t *)e->core_mmap + sizeof(*hdr));
 
-        if (stage && fcntl(e->core_fd, F_NOCACHE, 1) != 0) {
+        if (cache_slots) {
+            e->cache_slots = cache_slots;
+            e->cached = new CachedLayer[Q4_NUM_LAYERS]{};
+        }
+        if ((stage || cache_slots) && fcntl(e->core_fd, F_NOCACHE, 1) != 0) {
             perror("F_NOCACHE");
             q4_engine_destroy(e);
             return nullptr;
@@ -810,14 +828,38 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         auto is_router = [](const m5_tensor_entry_t &w) {
             return strnstr(w.name, ".ffn_gate_inp.weight", sizeof(w.name)) != nullptr;
         };
+        auto expert_part = [](const m5_tensor_entry_t &w) {
+            if (strnstr(w.name, ".ffn_gate_exps.weight", sizeof(w.name))) return 0;
+            if (strnstr(w.name, ".ffn_up_exps.weight", sizeof(w.name))) return 1;
+            if (strnstr(w.name, ".ffn_down_exps.weight", sizeof(w.name))) return 2;
+            return -1;
+        };
         auto skip_gpu = [&](const m5_tensor_entry_t &w) {
-            return is_router(w) || (stage && stage(w));
+            return is_router(w) || (stage && stage(w)) || (cache_slots && expert_part(w) >= 0);
         };
 
         // Create zero-copy MTLBuffer chunks (each <= 1.5 GB, aligned to 16 KB Apple Silicon page)
         const uint64_t MAX_CHUNK = 1536ULL * 1024ULL * 1024ULL;
         uint32_t i = 0;
         while (i < hdr->n_tensors) {
+            if (cache_slots && expert_part(entries[i]) >= 0) {
+                const auto &w = entries[i++];
+                int il = -1, part = expert_part(w);
+                if (sscanf(w.name, "blk.%d.", &il) != 1 || il < 0 || il >= Q4_NUM_LAYERS ||
+                    w.dtype != M5_DTYPE_Q2_G128 || w.nbytes != Q4_NUM_EXPERTS * expert_bytes ||
+                    w.offset > e->core_size || w.nbytes > e->core_size - w.offset ||
+                    e->cached[il].offset[part]) {
+                    fprintf(stderr, "[engine] Invalid Q2 expert tensor\n");
+                    q4_engine_destroy(e);
+                    return nullptr;
+                }
+                e->cached[il].offset[part] = w.offset;
+                TensorRef ref;
+                ref.dtype = w.dtype;
+                memcpy(ref.dims, w.dims, sizeof(ref.dims));
+                bind_tensor(e, w.name, ref);
+                continue;
+            }
             if (is_router(entries[i])) {
                 const auto &w = entries[i++];
                 int il = -1;
@@ -888,6 +930,14 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
             }
         }
 
+        if (cache_slots) {
+            for (int il = 0; il < Q4_NUM_LAYERS; ++il)
+                for (auto offset : e->cached[il].offset) if (!offset) {
+                    fprintf(stderr, "[engine] Missing expert tensor\n");
+                    q4_engine_destroy(e);
+                    return nullptr;
+                }
+        }
         // Allocate static shared activation + state buffers
         e->buf_emb         = alloc_shared(e->dev, Q4_HIDDEN * 4);
         e->buf_res_hc      = alloc_shared(e->dev, Q4_HC_DIM * 4);
@@ -1076,10 +1126,23 @@ q4_engine_t *q4_engine_create(const char *model_dir, const char *metal_src_path,
     return load_engine(model_dir, metal_src_path, max_ctx, nullptr);
 }
 
+q4_engine_t *q4_engine_create_cached(const char *model_dir, const char *metal_src_path,
+                                      int max_ctx, int slots) {
+    if (slots < 8 || slots > Q4_NUM_EXPERTS) return nullptr;
+    return load_engine(model_dir, metal_src_path, max_ctx, nullptr, slots);
+}
+
+void q4_engine_cache_stats(q4_engine_t *e, uint64_t *loads, uint64_t *requests, double *ms) {
+    *loads = e->cache_loads;
+    *requests = e->cache_requests;
+    *ms = e->cache_io_ms;
+}
+
 void q4_engine_destroy(q4_engine_t *e) {
     if (!e) return;
     @autoreleasepool {
         engram_close(&e->engram);
+        delete[] e->cached;
         e->weight_chunks = nil;
         e->mtp_buf = nil;
         if (e->mtp_mmap && e->mtp_mmap != MAP_FAILED) munmap(e->mtp_mmap, e->mtp_size);
@@ -1152,8 +1215,74 @@ static void encode_hc_combine_and_norm(q4_engine_t *e, id<MTLComputeCommandEncod
     [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_COUNT, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-static void encode_layer_body(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, int il, int pos,
-                              bool attn_xn_ready = false, const TensorRef *next_norm_after_ffn = NULL) {
+// Wait for routing before touching shared weights. On return the caller
+// continues encoding the same layer in a new command buffer. The next
+// routing fence also protects the temporary overflow arena from reuse.
+static void bind_cached_experts(q4_engine_t *e, int il, id<MTLCommandBuffer> __strong &cb,
+                                id<MTLComputeCommandEncoder> __strong &enc, id<MTLBuffer> ids,
+                                size_t offset, uint32_t rows) {
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "GPU routing failed: %s\n", cb.error.localizedDescription.UTF8String);
+        exit(1);
+    }
+    auto &cache = e->cached[il];
+    int capacity = e->cache_slots;
+    if (!cache.weights) cache.weights = alloc_shared(e->dev, 3 * capacity * expert_bytes);
+    auto selected = (uint32_t *)((uint8_t *)ids.contents + offset);
+    ExpertPlan plan;
+    if (!cache.map.prepare(selected, rows * Q4_NUM_EXPERTS_PER_TOK, capacity, plan)) {
+        fprintf(stderr, "Invalid expert index at layer %d\n", il);
+        exit(1);
+    }
+    bool large = plan.unique > capacity;
+    if (large && !e->overflow) e->overflow = alloc_shared(e->dev, 3 * Q4_NUM_EXPERTS * expert_bytes);
+    auto pool = (uint8_t *)cache.weights.contents;
+    auto temp = (uint8_t *)e->overflow.contents;
+    e->cache_requests += plan.unique;
+    e->cache_loads += plan.loads;
+    if (plan.loads) {
+        double start = eng_now_ms();
+        auto work = &plan;
+        auto offsets = cache.offset;
+        dispatch_apply(3 * plan.loads, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t index) {
+            int id = work->load[index / 3], part = index % 3;
+            int slot = work->slot[id];
+            uint8_t *dst = slot < capacity ? pool + (part * capacity + slot) * expert_bytes
+                                           : temp + (part * Q4_NUM_EXPERTS + slot) * expert_bytes;
+            off_t pos = offsets[part] + id * expert_bytes;
+            size_t done = 0;
+            while (done < expert_bytes) {
+                ssize_t n = pread(e->core_fd, dst + done, expert_bytes - done, pos + done);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) {
+                    fprintf(stderr, "Failed reading layer %d expert %d at offset %lld\n", il, id, pos);
+                    exit(1);
+                }
+                done += n;
+            }
+        });
+        e->cache_io_ms += eng_now_ms() - start;
+    }
+    // For an oversized batch all persistent slots are pinned. Combine
+    // them with the extra rows in the same order as the remapped IDs.
+    auto &layer = e->layers[il];
+    TensorRef *parts[] = {&layer.ffn_gate_exps, &layer.ffn_up_exps, &layer.ffn_down_exps};
+    for (int j = 0; j < 3; ++j) {
+        if (large) memcpy(temp + j * Q4_NUM_EXPERTS * expert_bytes,
+                          pool + j * capacity * expert_bytes, capacity * expert_bytes);
+        parts[j]->buf = large ? e->overflow : cache.weights;
+        parts[j]->offset = j * (large ? Q4_NUM_EXPERTS : capacity) * expert_bytes;
+    }
+    cb = [e->queue commandBuffer];
+    enc = [cb computeCommandEncoder];
+}
+
+static void encode_layer_body(q4_engine_t *e, id<MTLComputeCommandEncoder> __strong &enc, int il, int pos,
+                              bool attn_xn_ready = false, const TensorRef *next_norm_after_ffn = NULL,
+                               id<MTLCommandBuffer> __strong *command = nullptr) {
     const LayerWeights &L = e->layers[il];
 
     // 0. Layer 1 PLE (Engram injection from NVMe-streamed buf_ple_emb!)
@@ -1294,6 +1423,7 @@ static void encode_layer_body(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, 
     [enc setBuffer:e->buf_top_w         offset:0 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+    if (e->cached) bind_cached_experts(e, il, *command, enc, e->buf_top_ids, 0, 1);
     [enc setComputePipelineState:(L.ffn_gate_exps.dtype == M5_DTYPE_Q4_0) ? e->pso_moe_gu_q4 : e->pso_moe_gate_up];
     [enc setBuffer:e->buf_cur             offset:0 atIndex:0];
     [enc setBuffer:L.ffn_gate_exps.buf    offset:L.ffn_gate_exps.offset  atIndex:1];
@@ -1348,7 +1478,7 @@ const float *q4_engine_forward_token(q4_engine_t *e,
         [enc0 dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         // Layer 0 cannot fuse FFN combine with Layer 1 Attn norm because Layer 1 PLE modifies res_hc first
-        encode_layer_body(e, enc0, 0, pos, false, NULL);
+        encode_layer_body(e, enc0, 0, pos, false, NULL, &cb0);
         [enc0 endEncoding];
         [cb0 commit];
 
@@ -1367,7 +1497,7 @@ const float *q4_engine_forward_token(q4_engine_t *e,
             } else if (compute_logits) {
                 next_norm = &e->output_hc_norm;
             }
-            encode_layer_body(e, enc1, il, pos, attn_ready, next_norm);
+            encode_layer_body(e, enc1, il, pos, attn_ready, next_norm, &cb1);
         }
 
         if (compute_logits) {
@@ -1391,7 +1521,7 @@ const float *q4_engine_forward_token(q4_engine_t *e,
 }
 
 void q4_engine_warmup_pages(q4_engine_t *e) {
-    if (e && e->core_mmap && e->core_size > 0) {
+    if (e && !e->cached && e->core_mmap && e->core_size > 0) {
         madvise(e->core_mmap, e->core_size, MADV_WILLNEED);
     }
     if (e && e->mtp_mmap && e->mtp_size > 0) {
@@ -1454,10 +1584,11 @@ static void encode_hc_combine_and_norm_batch(q4_engine_t *e, id<MTLComputeComman
     [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_COUNT, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
+static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> __strong &enc,
                                int il, uint32_t start_pos, uint32_t B,
                                bool attn_xn_ready = false, const TensorRef *next_norm_after_ffn = NULL,
-                               bool verify_mode = false) {
+                               bool verify_mode = false,
+                               id<MTLCommandBuffer> __strong *command = nullptr) {
     const LayerWeights &L = e->layers[il];
 
     // 0. Layer 1 PLE (Engram injection)
@@ -1643,6 +1774,7 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:e->b_top_w               offset:0 atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+    if (e->cached) bind_cached_experts(e, il, *command, enc, e->b_top_ids, 0, B);
     // Expert-grouped routed MoE (reuses b_f16_tmp BEFORE swiglu overwrites it!)
     [enc setComputePipelineState:e->pso_moe_buckets];
     [enc setBuffer:e->b_top_ids    offset:0 atIndex:0];
@@ -2096,7 +2228,7 @@ const float *q4_engine_prefill(q4_engine_t *e,
             [enc0 dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 256, (NSUInteger)B, 1)
                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            encode_layer_batch(e, enc0, 0, cur_pos, (uint32_t)B, false, NULL);
+            encode_layer_batch(e, enc0, 0, cur_pos, (uint32_t)B, false, NULL, false, &cb0);
             [enc0 endEncoding];
             [cb0 commit];
 
@@ -2117,7 +2249,7 @@ const float *q4_engine_prefill(q4_engine_t *e,
             for (int il = 1; il < Q4_NUM_LAYERS; ++il) {
                 bool attn_ready = (il > 1);
                 const TensorRef *next_norm = (il + 1 < Q4_NUM_LAYERS) ? &e->layers[il + 1].hc_attn_norm : NULL;
-                encode_layer_batch(e, enc1, il, cur_pos, (uint32_t)B, attn_ready, next_norm);
+                encode_layer_batch(e, enc1, il, cur_pos, (uint32_t)B, attn_ready, next_norm, false, &cb1);
             }
 
             if (is_last_chunk) {
@@ -2288,6 +2420,7 @@ static double gpu_ms(id<MTLCommandBuffer> cb) {
 }
 
 void q4_engine_profile(q4_engine_t *e) {
+    if (e->cached) { fprintf(stderr, "Stage profiling requires resident experts\n"); return; }
     @autoreleasepool {
         // Warmup with 128 tokens so all weights are resident
         int32_t toks[128];
@@ -2927,9 +3060,10 @@ static void encode_delta_verify(q4_engine_t *e, id<MTLComputeCommandEncoder> enc
 }
 
 // Ultra-fast Zero-SRAM Register-Direct + Compacted Indirect MoE Layer Verify for B = 2..12!
-static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
+static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder> __strong &enc,
                                      int il, uint32_t start_pos, uint32_t B,
-                                     bool attn_xn_ready, const TensorRef *next_norm_after_ffn) {
+                                     bool attn_xn_ready, const TensorRef *next_norm_after_ffn,
+                               id<MTLCommandBuffer> __strong *command = nullptr) {
     const LayerWeights &L = e->layers[il];
 
     // 0. Layer 1 PLE (Engram injection via Half4 Q8_0)
@@ -3061,6 +3195,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     [enc setBuffer:e->b_top_w      offset:0 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+    if (e->cached) bind_cached_experts(e, il, *command, enc, e->b_top_ids, route_offset, B);
     // Compacted buckets + indirect dispatch arguments (gu + dn)
     [enc setComputePipelineState:e->pso_moe_buckets_c];
     [enc setBuffer:e->b_top_ids      offset:route_offset atIndex:0];
@@ -3222,8 +3357,8 @@ static void run_target_verify_batch(q4_engine_t *e, const int32_t *vtoks, int B,
     [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 256, (NSUInteger)B, 1)
          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    if (fast_reg) encode_layer_verify_fast(e, enc, 0, (uint32_t)start_pos, (uint32_t)B, false, NULL);
-    else          encode_layer_batch(e, enc, 0, (uint32_t)start_pos, (uint32_t)B, false, NULL, true);
+    if (fast_reg) encode_layer_verify_fast(e, enc, 0, (uint32_t)start_pos, (uint32_t)B, false, NULL, &cb);
+    else          encode_layer_batch(e, enc, 0, (uint32_t)start_pos, (uint32_t)B, false, NULL, true, &cb);
 
     if (!engram_preloaded) {
         [enc endEncoding];
@@ -3236,8 +3371,8 @@ static void run_target_verify_batch(q4_engine_t *e, const int32_t *vtoks, int B,
     for (int il = 1; il < Q4_NUM_LAYERS; ++il) {
         bool attn_ready = (il > 1);
         const TensorRef *next_norm = (il + 1 < Q4_NUM_LAYERS) ? &e->layers[il + 1].hc_attn_norm : &e->output_hc_norm;
-        if (fast_reg) encode_layer_verify_fast(e, enc, il, (uint32_t)start_pos, (uint32_t)B, attn_ready, next_norm);
-        else          encode_layer_batch(e, enc, il, (uint32_t)start_pos, (uint32_t)B, attn_ready, next_norm, true);
+        if (fast_reg) encode_layer_verify_fast(e, enc, il, (uint32_t)start_pos, (uint32_t)B, attn_ready, next_norm, &cb);
+        else          encode_layer_batch(e, enc, il, (uint32_t)start_pos, (uint32_t)B, attn_ready, next_norm, true, &cb);
     }
 
     if (fast_reg) {
@@ -3553,6 +3688,7 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
 }
 
 void q4_engine_profile_spec(q4_engine_t *e) {
+    if (e->cached) { fprintf(stderr, "Stage profiling requires resident experts\n"); return; }
     @autoreleasepool {
         q4_engine_warmup_pages(e);
         int32_t toks[64];

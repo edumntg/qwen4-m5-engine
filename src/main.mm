@@ -41,8 +41,9 @@ static void print_usage(const char *prog) {
         "  --no-think   Append empty <think></think> block for fast direct answers\n"
         "  --bench      Benchmark warm prefill and decode (-n controls length)\n"
         "  --bench-suite Run five warm workloads (-t 0 for greedy)\n"
+        "  --expert-cache <slots> Cache 8-256 experts per layer on demand (slower, less memory)\n"
         "  --bench-routes Count expert reuse and discarded work in fast verification\n"
-        "  --bench-ids  Print generated token IDs after each suite workload\n"
+        "  --bench-ids  Print generated token IDs for --bench or --bench-suite\n"
         "  --profile    Run detailed per-component GPU stage profiler\n"
         "  --profile-spec Profile small-batch verify (B=2..12) & native Qwen4 MTP latency\n"
         "  --spec <m>   Speculative decoding mode: off, ngram (0), mtp (1), hybrid (2, default), copy (3)\n"
@@ -66,7 +67,7 @@ int main(int argc, char **argv) {
     const char *prompt    = "Explain in three crisp sentences how Mixture-of-Experts models save compute.";
     int raw_mode = 0;
     int no_think = 1;
-    int bench_mode = 0;
+    int bench_mode = 0, cache_slots = 0;
     int bench_suite = 0, bench_ids = 0, bench_routes = 0;
     int profile_mode = 0;
     int profile_spec = 0;
@@ -102,6 +103,15 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--think") == 0) no_think = 0;
         else if (strcmp(argv[i], "--no-think") == 0) no_think = 1;
         else if (strcmp(argv[i], "--bench") == 0) bench_mode = 1;
+        else if (strcmp(argv[i], "--expert-cache") == 0) {
+            char *end = nullptr;
+            long slots = ++i < argc ? strtol(argv[i], &end, 10) : 0;
+            if (slots < 8 || slots > Q4_NUM_EXPERTS || *end) {
+                fprintf(stderr, "--expert-cache expects 8 to 256 slots per layer\n");
+                return 1;
+            }
+            cache_slots = (int)slots;
+        }
         else if (strcmp(argv[i], "--bench-routes") == 0) bench_routes = 1;
         else if (strcmp(argv[i], "--bench-ids") == 0) bench_ids = 1;
         else if (strcmp(argv[i], "--bench-suite") == 0) bench_suite = 1;
@@ -136,7 +146,13 @@ int main(int argc, char **argv) {
     q4_tokenizer_t tok;
     if (q4_tokenizer_load(&tok, vocab_path) != 0) return 1;
 
-    q4_engine_t *eng = q4_engine_create(model_dir, metal_src, gp.max_ctx);
+    if (cache_slots && (profile_mode || profile_spec)) {
+        fprintf(stderr, "Use --bench with --expert-cache. Stage profiling requires resident experts.\n");
+        q4_tokenizer_free(&tok);
+        return 1;
+    }
+    q4_engine_t *eng = cache_slots ? q4_engine_create_cached(model_dir, metal_src, gp.max_ctx, cache_slots)
+                                   : q4_engine_create(model_dir, metal_src, gp.max_ctx);
     if (!eng) return 1;
     q4_engine_set_mtp_config(eng, mtp_pos_off, mtp_q2_lm, mtp_margin);
     q4_engine_set_mtp_screen(eng, mtp_screen);
@@ -350,6 +366,9 @@ int main(int argc, char **argv) {
         q4_spec_stats_t sstats;
         memset(&sstats, 0, sizeof(sstats));
         sstats.count_routes = bench_routes;
+        uint64_t misses0, requests0;
+        double io0;
+        q4_engine_cache_stats(eng, &misses0, &requests0, &io0);
         double td0 = now_ms();
 
         // First token comes directly from prefill logits
@@ -400,6 +419,11 @@ int main(int argc, char **argv) {
         q4_engine_memory_stats(eng, &rss_gb, &gpu_gb);
         q4_engine_engram_stats(eng, &eng_reads, &eng_ms);
         printf("\n------------------------------------------------------------------------\n");
+        if (bench_ids) {
+            printf("[ids 1]");
+            for (int j = 0; j < ng; ++j) printf(" %d", btoks[np+j]);
+            printf("\n");
+        }
         printf("[bench] Reading (Prefill): %d tok in %.1f ms (%.1f tok/s)\n", np, pf_ms, (double)np / (pf_ms * 1e-3));
         if (ng > 1) {
             printf("[bench] Writing (Decode):  %d tok in %.1f ms (%.2f tok/s)\n", ng - 1, dc_ms, (double)(ng - 1) / (dc_ms * 1e-3));
@@ -413,6 +437,13 @@ int main(int argc, char **argv) {
                    sstats.n_ngram_steps, sstats.n_mtp_drafts);
         }
         print_routes(sstats);
+        if (cache_slots) {
+            uint64_t misses, requests;
+            double io;
+            q4_engine_cache_stats(eng, &misses, &requests, &io);
+            printf("[cache] %d slots per layer, %llu misses in %llu requests, %.1f ms reading experts during decode\n",
+                   cache_slots, misses-misses0, requests-requests0, io-io0);
+        }
         printf("[bench] Engram: %llu NVMe reads in %.1f ms (streamed table)\n", (unsigned long long)eng_reads, eng_ms);
         printf("[bench] Memory: RSS %.2f GB | Metal GPU %.2f GB\n", rss_gb, gpu_gb);
         free(btoks);

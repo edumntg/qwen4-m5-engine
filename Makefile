@@ -20,7 +20,7 @@ build/tokenizer.o: src/tokenizer.c src/tokenizer.h | build
 build/engram.o: src/engram.c src/engram.h src/m5_format.h | build
 	$(CC) $(CFLAGS) -c src/engram.c -o $@
 
-build/engine.o: src/engine.mm src/engine.h src/expert_stats.h src/m5_format.h src/engram.h | build
+build/engine.o: src/engine.mm src/engine.h src/expert_stats.h src/expert_cache.h src/m5_format.h src/engram.h | build
 	$(CXX) $(OBJCXX) -c src/engine.mm -o $@
 
 build/server.o: src/server.mm src/server.h src/engine.h src/tokenizer.h src/m5_format.h | build
@@ -38,7 +38,7 @@ serve: build/qwen4_m5
 build/test_kernels: tests/test_kernels.mm build/engram.o src/m5_format.h src/engram.h | build
 	$(CXX) $(OBJCXX) tests/test_kernels.mm build/engram.o $(FRAMEWORKS) -lm -o $@
 
-build/test_routes: tests/test_routes.cpp src/expert_stats.h src/engine.h src/m5_format.h src/engram.h | build
+build/test_routes: tests/test_routes.cpp src/expert_stats.h src/expert_cache.h src/engine.h src/m5_format.h src/engram.h | build
 	$(CXX) -std=c++17 -Wall -Wextra $< -o $@
 
 test: build/test_kernels build/test_routes
@@ -59,14 +59,14 @@ build/bench_guard: benchmarks/guard.mm | build
 	$(CXX) $(OBJCXX) $< -framework Foundation -o $@
 
 .PHONY: bench-layers
-build/bench_layers: benchmarks/layers.mm src/engine.mm src/engine.h src/expert_stats.h src/m5_format.h build/engram.o build/tokenizer.o | build
+build/bench_layers: benchmarks/layers.mm src/engine.mm src/engine.h src/expert_stats.h src/expert_cache.h src/m5_format.h build/engram.o build/tokenizer.o | build
 	$(CXX) $(OBJCXX) $< build/engram.o build/tokenizer.o $(FRAMEWORKS) -o $@
 
 bench-layers: build/bench_layers build/bench_guard
 	./build/bench_guard ./build/bench_layers
 
 .PHONY: bench-recurrent
-build/bench_recurrent: benchmarks/recurrent.mm src/engine.mm src/engine.h src/expert_stats.h src/m5_format.h build/engram.o build/tokenizer.o | build
+build/bench_recurrent: benchmarks/recurrent.mm src/engine.mm src/engine.h src/expert_stats.h src/expert_cache.h src/m5_format.h build/engram.o build/tokenizer.o | build
 	$(CXX) $(OBJCXX) $< build/engram.o build/tokenizer.o $(FRAMEWORKS) -o $@
 
 bench-recurrent: build/bench_recurrent build/bench_guard

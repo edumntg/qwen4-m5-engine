@@ -104,3 +104,27 @@ Distinct layer-expert pairs used exclusively for rejected rows fell from
 in both runs. This replay used previously captured hidden states for draft
 generation and loaded target weights layer by layer. It does not measure
 end-to-end throughput.
+
+## Bounded expert cache
+
+For an end-to-end run on a busy machine, start with a small cache.
+
+```sh
+make all build/bench_guard
+./build/bench_guard ./build/qwen4_m5 --bench -n 96 -t 0 --expert-cache 64 --bench-ids
+```
+
+With Q2_G128 weights, `--expert-cache N` keeps N experts per layer
+(8–256). Each extra slot across all layers costs 33.75 MiB. After routing,
+the CPU loads missing weights with uncached reads and remaps expert IDs
+without changing their order or scores. Oversized batches share a single
+216 MiB overflow buffer across layers. The cache survives prompt resets.
+Omit this option for resident execution. Stage profilers need resident weights.
+
+On the M5 Air, 112 slots used 6.04 GiB of Metal allocations and gave
+45.44 tok/s on the technical prompt. All 96 output IDs matched the saved
+v11 greedy run. The 95 timed tokens included 510.8 ms of expert reads
+(2,191 misses across 29,301 distinct requests summed over layer batches).
+The resident v11 reference was 73.57 tok/s. The cache trades throughput
+for memory headroom. A 144-slot test triggered the memory guard on the same
+machine. Available headroom varies with other applications.
