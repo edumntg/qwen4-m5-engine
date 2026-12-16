@@ -900,7 +900,7 @@ int main() {
 
             id<MTLComputePipelineState> pB  = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_build_buckets_direct"] error:&err];
             id<MTLComputePipelineState> pGU = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_verify_gate_up_compact"] error:&err];
-            id<MTLComputePipelineState> pDN = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_verify_down_compact"] error:&err];
+            id<MTLComputePipelineState> pDN = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_verify_down_compact_x8"] error:&err];
             id<MTLComputePipelineState> pSH = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_sh_gu_b4"] error:&err];
 
             id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -924,7 +924,7 @@ int main() {
             [enc setBuffer:bCnt offset:0 atIndex:2]; [enc setBuffer:bTok offset:0 atIndex:3];
             [enc setBuffer:bSlot offset:0 atIndex:4]; [enc setBuffer:bAct offset:0 atIndex:5];
             [enc setBuffer:bSOut offset:0 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_SIZE / 8, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_SIZE / 32, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             [enc setComputePipelineState:pSH];
             [enc setBuffer:bWgs offset:0 atIndex:0]; [enc setBuffer:bWus offset:0 atIndex:1];

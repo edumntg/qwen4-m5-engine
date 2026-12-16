@@ -4231,23 +4231,26 @@ kernel void moe_verify_gate_up_compact(
     uint k_off = (blk_id << 7) + (half_b << 6);
     uint list_base = exp_id * 256;
 
+    // The expert's weights serve every token in this bucket.
+    half4 gate_weights[16], up_weights[16];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i) {
+        uint shift = (i & 3u) * 8u;
+        gate_weights[i] = q2lut[(qg_v[i >> 2] >> shift) & 255u];
+        up_weights[i] = q2lut[(qu_v[i >> 2] >> shift) & 255u];
+    }
+
     for (uint m = 0; m < cnt; ++m) {
         uint t = exp_toks[list_base + m];
         uint s = exp_slots[list_base + m];
         device const half4 *x = (device const half4 *)(X_f16 + t * Q4_HIDDEN + k_off);
         float ag = 0.0f, au = 0.0f, sx = 0.0f;
         #pragma clang loop unroll(full)
-        for (uint w = 0; w < 4; ++w) {
-            uint wg_u = qg_v[w], wu_u = qu_v[w];
-            #pragma clang loop unroll(full)
-            for (uint j = 0; j < 4; ++j) {
-                half4 xv = x[w * 4 + j];
-                sx += float(xv.x + xv.y) + float(xv.z + xv.w);
-                uint qg = (wg_u >> (j * 8)) & 0xFFu;
-                ag += float(dot(q2lut[qg], xv));
-                uint qu = (wu_u >> (j * 8)) & 0xFFu;
-                au += float(dot(q2lut[qu], xv));
-            }
+        for (uint i = 0; i < 16; ++i) {
+            half4 xv = x[i];
+            sx += float(xv.x + xv.y) + float(xv.z + xv.w);
+            ag += float(dot(gate_weights[i], xv));
+            au += float(dot(up_weights[i], xv));
         }
         float vg = simd_sum(fma(dg, ag, mg * sx));
         float vu = simd_sum(fma(du, au, mu * sx));
@@ -4257,8 +4260,8 @@ kernel void moe_verify_gate_up_compact(
     }
 }
 
-// Compacted Zero-SRAM Register-Pinned Down-Projection: 2 rows/simdgroup + ONCE-loaded uint32 weights!
-kernel void moe_verify_down_compact(
+// Share each activation vector across adjacent output rows.
+kernel void moe_verify_down_compact_x8(
     device const half    *inter_f16   [[buffer(0)]],
     device const uint8_t *w_down_exp  [[buffer(1)]],
     device const uint    *exp_counts  [[buffer(2)]],
@@ -4273,42 +4276,47 @@ kernel void moe_verify_down_compact(
     uint exp_id = active_exps[tgid.y];
     if (exp_id >= Q4_NUM_EXPERTS) return;
     uint cnt = exp_counts[exp_id];
-    uint row0 = (tgid.x * 4 + simd_id) * 2;
-    if (row0 >= Q4_HIDDEN) return;
-    uint row1 = row0 + 1;
+    constexpr uint rows = 8;
+    uint row = (tgid.x * 4 + simd_id) * rows;
+    if (row >= Q4_HIDDEN) return;
 
     uint blk_id = simd_lane >> 3;
-    uint sub_l  = simd_lane & 7u;
-    ulong base0 = ((ulong)exp_id * 2048UL + (ulong)row0) * (4UL * 36UL);
-    ulong base1 = ((ulong)exp_id * 2048UL + (ulong)row1) * (4UL * 36UL);
-    device const block_q2_g128 *b0 = (device const block_q2_g128 *)(w_down_exp + base0) + blk_id;
-    device const block_q2_g128 *b1 = (device const block_q2_g128 *)(w_down_exp + base1) + blk_id;
-    float d0 = float(b0->d), m0 = float(b0->m);
-    float d1 = float(b1->d), m1 = float(b1->m);
-    uint q_off = sub_l << 2;
-    uint w0_u = *(device const uint *)(b0->qs + q_off);
-    uint w1_u = *(device const uint *)(b1->qs + q_off);
+    uint sub_l = simd_lane & 7u;
     uint k_off = (blk_id << 7) + (sub_l << 4);
-    uint list_base = exp_id * 256;
+    ulong base = ((ulong)exp_id * Q4_HIDDEN + row) * (4UL * 36UL);
+    device const block_q2_g128 *blocks =
+        (device const block_q2_g128 *)(w_down_exp + base) + blk_id;
+    float scale[rows], bias[rows];
+    half4 weights[rows][4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < rows; ++i) {
+        device const block_q2_g128 *block = blocks + i * 4;
+        scale[i] = float(block->d);
+        bias[i] = float(block->m);
+        uint packed = *(device const uint *)(block->qs + sub_l * 4);
+        #pragma clang loop unroll(full)
+        for (uint g = 0; g < 4; ++g)
+            weights[i][g] = q2lut[(packed >> (8 * g)) & 255u];
+    }
 
     for (uint m = 0; m < cnt; ++m) {
-        uint r = exp_toks[list_base + m] * 8 + exp_slots[list_base + m];
+        uint index = exp_id * 256 + m;
+        uint r = exp_toks[index] * 8 + exp_slots[index];
         device const half4 *x = (device const half4 *)(inter_f16 + r * Q4_MOE_INTER + k_off);
-        float a0 = 0.0f, a1 = 0.0f, sx = 0.0f;
+        float accum[rows] = {};
+        float sx = 0.0f;
         #pragma clang loop unroll(full)
         for (uint g = 0; g < 4; ++g) {
             half4 xv = x[g];
             sx += float(xv.x + xv.y) + float(xv.z + xv.w);
-            uint q0 = (w0_u >> (g * 8)) & 0xFFu;
-            a0 += float(dot(q2lut[q0], xv));
-            uint q1 = (w1_u >> (g * 8)) & 0xFFu;
-            a1 += float(dot(q2lut[q1], xv));
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < rows; ++i)
+                accum[i] += float(dot(weights[i][g], xv));
         }
-        float v0 = simd_sum(fma(d0, a0, m0 * sx));
-        float v1 = simd_sum(fma(d1, a1, m1 * sx));
-        if (simd_lane == 0) {
-            slot_out[r * Q4_HIDDEN + row0] = half(v0);
-            slot_out[r * Q4_HIDDEN + row1] = half(v1);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < rows; ++i) {
+            float v = simd_sum(fma(scale[i], accum[i], bias[i] * sx));
+            if (simd_lane == 0) slot_out[r * Q4_HIDDEN + row + i] = half(v);
         }
     }
 }

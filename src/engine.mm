@@ -209,6 +209,7 @@ struct q4_engine {
     id<MTLComputePipelineState> pso_moe_buckets_c;
     id<MTLComputePipelineState> pso_moe_v_gu_c;
     id<MTLComputePipelineState> pso_moe_v_dn_c;
+    uint32_t moe_down_groups;
     id<MTLComputePipelineState> pso_f32_to_f16_v4;
     id<MTLComputePipelineState> pso_moe_gu_q4;
     id<MTLComputePipelineState> pso_moe_dn_q4;
@@ -780,7 +781,11 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         e->pso_moe_v_dn       = make_pso(e->dev, e->lib, @"moe_verify_down_q2");
         e->pso_moe_buckets_c  = make_pso(e->dev, e->lib, @"moe_build_buckets_direct");
         e->pso_moe_v_gu_c     = make_pso(e->dev, e->lib, @"moe_verify_gate_up_compact");
-        e->pso_moe_v_dn_c     = make_pso(e->dev, e->lib, @"moe_verify_down_compact");
+        // Alternate shader files may still use two rows per SIMD group.
+        bool wide_down = [e->lib.functionNames containsObject:@"moe_verify_down_compact_x8"];
+        e->moe_down_groups = Q4_HIDDEN_SIZE / (wide_down ? 32 : 8);
+        e->pso_moe_v_dn_c = make_pso(e->dev, e->lib, wide_down ? @"moe_verify_down_compact_x8"
+                                                                : @"moe_verify_down_compact");
         e->pso_f32_to_f16_v4  = make_pso(e->dev, e->lib, @"f32_to_f16_vec4");
         e->pso_moe_gu_q4      = make_pso(e->dev, e->lib, @"moe_fused_gate_up_swiglu_q4");
         e->pso_moe_dn_q4      = make_pso(e->dev, e->lib, @"moe_fused_down_reduce_q4");
@@ -2978,7 +2983,36 @@ static inline void encode_gemv_batch(q4_engine_t *e, id<MTLComputeCommandEncoder
     [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
-// Fast Fused FP16-xn Hyper-Connection mix for B = 2..8 verify (2 kernels, zero f32_to_f16 cast!)
+// The Q4 up projection retains per-row accumulators across all four HC
+// streams. Split large batches to bound register and threadgroup storage.
+// The down projection still reads its weights only once per batch.
+static void encode_hc_up_rows(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
+                              const TensorRef &w_up, uint32_t stride, uint32_t first, uint32_t rows) {
+    bool q8 = w_up.dtype == M5_DTYPE_Q8_0;
+    [enc setComputePipelineState:(q8 ? e->pso_hc_up_q8_b[rows] : e->pso_hc_up_q4_b[rows])];
+    [enc setBuffer:e->b_hc_lo_inj offset:first * stride * sizeof(float)       atIndex:0];
+    [enc setBuffer:w_up.buf       offset:w_up.offset                           atIndex:1];
+    [enc setBuffer:e->b_xn        offset:first * Q4_HC_DIM * sizeof(__fp16)   atIndex:2];
+    [enc setBuffer:e->b_cur       offset:first * Q4_HIDDEN * sizeof(float)    atIndex:3];
+    [enc setBuffer:e->b_f16_tmp   offset:first * Q4_HIDDEN * sizeof(__fp16)   atIndex:4];
+    [enc setBytes:&stride length:4 atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void encode_hc_up_verify(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
+                                const TensorRef &w_up, uint32_t stride, uint32_t B) {
+    uint32_t first = 0;
+    if (w_up.dtype == M5_DTYPE_Q4_0 && B >= 6) {
+        while (B - first > 4) {
+            // Leaving two to four rows avoids the unsupported single-row case.
+            encode_hc_up_rows(e, enc, w_up, stride, first, 3);
+            first += 3;
+        }
+    }
+    encode_hc_up_rows(e, enc, w_up, stride, first, B - first);
+}
+
+// FP16 hyper-connection mix for verification batches of 2 to 12 rows.
 static void encode_hc_mix_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
                                       const TensorRef &w_norm, const TensorRef &w_down_inj, const TensorRef &w_up,
                                       uint32_t B, bool skip_norm, bool has_inject) {
@@ -3004,15 +3038,7 @@ static void encode_hc_mix_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncode
     [enc setBytes:&out_s length:4 atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake((N + 1) / 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-    // Fused SiLU + W_up + Sigmoid + Collapse -> writes BOTH b_cur (FP32) AND b_f16_tmp (FP16)!
-    [enc setComputePipelineState:(w_up.dtype == M5_DTYPE_Q8_0) ? e->pso_hc_up_q8_b[B] : e->pso_hc_up_q4_b[B]];
-    [enc setBuffer:e->b_hc_lo_inj offset:0 atIndex:0];
-    [enc setBuffer:w_up.buf       offset:w_up.offset atIndex:1];
-    [enc setBuffer:e->b_xn        offset:0 atIndex:2];
-    [enc setBuffer:e->b_cur       offset:0 atIndex:3];
-    [enc setBuffer:e->b_f16_tmp   offset:0 atIndex:4];
-    [enc setBytes:&stride_lo length:4 atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    encode_hc_up_verify(e, enc, w_up, stride_lo, B);
 }
 
 static void encode_hc_combine_and_norm_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
@@ -3234,7 +3260,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     encode_gemv_q4_wide_h(e, enc, L.ffn_down_shexp, e->b_sh_gate, Q4_SHARED_INTER_SIZE, e->b_sh_out, Q4_HIDDEN,
                           B, Q4_SHARED_INTER_SIZE, Q4_HIDDEN, 1.0f);
 
-    // Routed Q2_G128 Down (2 rows/simdgroup)
+    // Routed Q2_G128 Down (8 rows/simdgroup)
     [enc setComputePipelineState:e->pso_moe_v_dn_c];
     [enc setBuffer:e->b_moe_inter      offset:0 atIndex:0];
     [enc setBuffer:L.ffn_down_exps.buf offset:L.ffn_down_exps.offset atIndex:1];
@@ -3243,7 +3269,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     [enc setBuffer:e->b_exp_slots      offset:0 atIndex:4];
     [enc setBuffer:e->v_active_exps    offset:0 atIndex:5];
     [enc setBuffer:e->b_moe_slot_out   offset:0 atIndex:6];
-    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_SIZE / 8, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(e->moe_down_groups, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     [enc setComputePipelineState:e->pso_moe_red_sh];
     [enc setBuffer:e->b_moe_slot_out offset:0 atIndex:0];
@@ -3904,7 +3930,7 @@ void q4_engine_profile_spec(q4_engine_t *e) {
                     [enc setBuffer:e->b_exp_counts offset:0 atIndex:2]; [enc setBuffer:e->b_exp_toks offset:0 atIndex:3];
                     [enc setBuffer:e->b_exp_slots offset:0 atIndex:4]; [enc setBuffer:e->v_active_exps offset:0 atIndex:5];
                     [enc setBuffer:e->b_moe_slot_out offset:0 atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_SIZE / 8, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(e->moe_down_groups, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     [enc setComputePipelineState:e->pso_moe_red_sh];
                     [enc setBuffer:e->b_moe_slot_out offset:0 atIndex:0]; [enc setBuffer:e->b_sh_out offset:0 atIndex:1];
                     [enc setBuffer:e->b_top_w offset:0 atIndex:2]; [enc setBuffer:e->b_block_out offset:0 atIndex:3];

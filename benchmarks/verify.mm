@@ -82,11 +82,12 @@ int main(int argc, char **argv) {
         };
         auto reference = library(@"src/kernels.metal");
         auto candidate = argc == 2 ? library([NSString stringWithUTF8String:argv[1]]) : reference;
+        bool legacy_down = ![candidate.functionNames containsObject:@"moe_verify_down_compact_x8"];
         Buffer sums = alloc(maxB * (K / 32) * sizeof(float));
         for (uint32_t b : {2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
             for (int stage = 0; stage < 3; ++stage) {
                 NSString *name = stage == 0 ? [NSString stringWithFormat:@"gemv_q4_wide_h_b%u", b] :
-                                 stage == 1 ? @"moe_verify_gate_up_compact" : @"moe_verify_down_compact";
+                                 stage == 1 ? @"moe_verify_gate_up_compact" : @"moe_verify_down_compact_x8";
                 bool reuse = stage == 0 && b >= 5;
                 auto pipeline = [&](id<MTLLibrary> lib, NSString *entry) {
                     NSError *err = nil;
@@ -97,6 +98,7 @@ int main(int argc, char **argv) {
                     return p;
                 };
                 NSString *alternate = reuse ? [NSString stringWithFormat:@"gemv_q4_sum_h_b%u", b] : name;
+                if (stage == 2 && legacy_down) alternate = @"moe_verify_down_compact";
                 Pipeline pipes[2] = {pipeline(reference, name), pipeline(candidate, alternate)};
                 Pipeline sum = reuse ? pipeline(candidate, @"q4_block_sums") : nil;
                 bool compare = reuse || argc == 2;
@@ -112,14 +114,14 @@ int main(int argc, char **argv) {
                         return 2;
                     for (int j = 0; j < (compare ? 2 : 1); ++j) {
                         int which = compare ? (j ^ (i & 1)) : 0;
-                        if (which && reuse) memset(result.contents, 0xff, bytes);
+                        if (which) memset(result.contents, 0xff, bytes);
                         auto cb = [queue commandBuffer];
                         auto enc = [cb computeCommandEncoder];
                         [enc setComputePipelineState:pipes[which]];
                         constexpr int reps = 16;
                         for (int r = 0; r < reps; ++r) {
                             int g = r % groups;
-                            uint32_t nx = stage == 0 ? N/8 : stage == 1 ? 128 : 256;
+                            uint32_t nx = stage == 0 ? N/8 : stage == 1 ? 128 : K / (which && legacy_down ? 8 : 32);
                             if (stage == 0) {
                                 if (which && reuse) {
                                     [enc setComputePipelineState:sum];

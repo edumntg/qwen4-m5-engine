@@ -88,6 +88,32 @@ static void check_short_head(q4_engine_t *e, uint32_t rows) {
     e->vocab_blocks.clear();
 }
 
+static void check_hc_tiles(q4_engine_t *e) {
+    const auto &up = e->layers[0].hc_attn_up;
+    check(up.dtype == M5_DTYPE_Q4_0, "Expected Q4 HC up weights");
+    constexpr uint32_t stride = Q4_HC_LOWRANK + Q4_HC_COUNT;
+    auto lo = (float *)e->b_hc_lo_inj.contents;
+    auto xn = (__fp16 *)e->b_xn.contents;
+    for (uint32_t i = 0; i < Q4_SPEC_FAST_B * stride; ++i) lo[i] = (int(i % 37) - 18) / 19.f;
+    for (int i = 0; i < Q4_SPEC_FAST_B * Q4_HC_DIM; ++i) xn[i] = (i % 67 - 33) / 37.f;
+    for (uint32_t rows = 6; rows <= Q4_SPEC_FAST_B; ++rows) {
+        size_t bytes = rows * Q4_HIDDEN * sizeof(__fp16);
+        std::vector<unsigned char> reference(bytes);
+        auto cb = [e->queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        encode_hc_up_rows(e, enc, up, stride, 0, rows);
+        submit(cb, enc);
+        memcpy(reference.data(), e->b_f16_tmp.contents, bytes);
+        memset(e->b_f16_tmp.contents, 0xff, bytes);
+        cb = [e->queue commandBuffer];
+        enc = [cb computeCommandEncoder];
+        encode_hc_up_verify(e, enc, up, stride, rows);
+        submit(cb, enc);
+        check(!memcmp(reference.data(), e->b_f16_tmp.contents, bytes), "HC tile mismatch");
+    }
+    puts("Q4 HC up matched the full dispatch for B=6 through 12.");
+}
+
 static void profile(q4_engine_t *e, const int32_t *tokens, int n) {
     // The last eight tokens are a fixed continuation. Every pass starts from
     // the same recurrent state. The prefill pass advances it once per layer.
@@ -120,6 +146,7 @@ static void profile(q4_engine_t *e, const int32_t *tokens, int n) {
     for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
         @autoreleasepool {
             stage_layer(e, il, arena);
+            if (il == 0) check_hc_tiles(e);
             if (q4_is_gdn_layer(il)) {
                 memset(e->gdn_conv_states[il].contents, 0, e->gdn_conv_states[il].length);
                 memset(e->gdn_ssm_states[il].contents, 0, e->gdn_ssm_states[il].length);

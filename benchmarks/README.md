@@ -61,6 +61,9 @@ Use them to diagnose kernel costs only. The profiler shares recurrent
 storage across layers and checks each GDN layer twice on the same four-row
 input. The final state and residuals must match byte for byte when the
 preceding four updates are applied separately or during verification.
+The Q4 hyper-connection up projection splits batches of six or more into
+groups of two to four rows. The harness also compares that result against
+the original single dispatch byte for byte for every size from 6 to 12.
 These extra checks are excluded from the reported times.
 
 ## Partial acceptance
@@ -100,7 +103,9 @@ For batches of 2–12 rows, verification submits a fixed grid of eight
 expert slots per row. The bucket kernel packs distinct expert IDs at the
 front and marks unused slots with ID 256. Both projections exit before
 loading weights for those slots. A repeated expert still processes all its
-selected rows. This removes both indirect dispatches per layer.
+selected rows. This removes both indirect dispatches per layer. Both Q2
+projections unpack the weights once for all rows that use that expert.
+The down projection computes eight output rows per SIMD group.
 
 These counts describe the selected weights. Actual memory traffic also
 depends on cache hits and how often a kernel reloads a shared expert.
