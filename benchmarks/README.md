@@ -138,8 +138,9 @@ make all build/bench_guard
 With Q2_G128 weights, `--expert-cache N` keeps N experts per layer
 (8–256). Each extra slot across all layers costs 33.75 MiB. After routing,
 the CPU loads missing weights with uncached reads and remaps expert IDs
-without changing their order or scores. Oversized batches share a single
-216 MiB overflow buffer across layers. The cache survives prompt resets.
+without changing their order or scores. Oversized batches share one overflow buffer across layers. It grows to
+fit the distinct experts in the batch, up to 216 MiB. The engine releases
+the buffer after batched prefill and allocates it on demand during decode. The cache survives prompt resets.
 Omit this option for resident execution. Stage profilers need resident weights.
 
 On the M5 Air, 112 slots used 6.04 GiB of Metal allocations and gave

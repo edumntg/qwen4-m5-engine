@@ -1225,6 +1225,17 @@ static void encode_hc_combine_and_norm(q4_engine_t *e, id<MTLComputeCommandEncod
     [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_COUNT, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+// Layer bindings also retain the shared arena. Drop every such reference
+// after the last submission has completed before resizing or retiring it.
+static void release_expert_overflow(q4_engine_t *e) {
+    if (!e->overflow) return;
+    for (auto &layer : e->layers) {
+        for (auto part : {&layer.ffn_gate_exps, &layer.ffn_up_exps, &layer.ffn_down_exps})
+            if (part->buf == e->overflow) part->buf = nil;
+    }
+    e->overflow = nil;
+}
+
 // Wait for routing before touching shared weights. On return the caller
 // continues encoding the same layer in a new command buffer. The next
 // routing fence also protects the temporary overflow arena from reuse.
@@ -1248,7 +1259,18 @@ static void bind_cached_experts(q4_engine_t *e, int il, id<MTLCommandBuffer> __s
         exit(1);
     }
     bool large = plan.unique > capacity;
-    if (large && !e->overflow) e->overflow = alloc_shared(e->dev, 3 * Q4_NUM_EXPERTS * expert_bytes);
+    int stride = capacity;
+    if (large) {
+        // Small verification batches select at most eight experts per row.
+        // Round up to amortize allocation when draft lengths fluctuate.
+        stride = 16;
+        while (stride < plan.unique) stride *= 2;
+        size_t bytes = 3 * stride * expert_bytes;
+        if (e->overflow.length < bytes) {
+            release_expert_overflow(e);
+            e->overflow = alloc_shared(e->dev, bytes);
+        }
+    }
     auto pool = (uint8_t *)cache.weights.contents;
     auto temp = (uint8_t *)e->overflow.contents;
     e->cache_requests += plan.unique;
@@ -1261,7 +1283,7 @@ static void bind_cached_experts(q4_engine_t *e, int il, id<MTLCommandBuffer> __s
             int id = work->load[index / 3], part = index % 3;
             int slot = work->slot[id];
             uint8_t *dst = slot < capacity ? pool + (part * capacity + slot) * expert_bytes
-                                           : temp + (part * Q4_NUM_EXPERTS + slot) * expert_bytes;
+                                           : temp + (part * stride + slot) * expert_bytes;
             off_t pos = offsets[part] + id * expert_bytes;
             size_t done = 0;
             while (done < expert_bytes) {
@@ -1281,10 +1303,10 @@ static void bind_cached_experts(q4_engine_t *e, int il, id<MTLCommandBuffer> __s
     auto &layer = e->layers[il];
     TensorRef *parts[] = {&layer.ffn_gate_exps, &layer.ffn_up_exps, &layer.ffn_down_exps};
     for (int j = 0; j < 3; ++j) {
-        if (large) memcpy(temp + j * Q4_NUM_EXPERTS * expert_bytes,
+        if (large) memcpy(temp + j * stride * expert_bytes,
                           pool + j * capacity * expert_bytes, capacity * expert_bytes);
         parts[j]->buf = large ? e->overflow : cache.weights;
-        parts[j]->offset = j * (large ? Q4_NUM_EXPERTS : capacity) * expert_bytes;
+        parts[j]->offset = j * stride * expert_bytes;
     }
     cb = [e->queue commandBuffer];
     enc = [cb computeCommandEncoder];
@@ -2322,6 +2344,7 @@ const float *q4_engine_prefill(q4_engine_t *e,
 
             done += B;
         }
+        release_expert_overflow(e);
         return (const float *)e->buf_logits.contents;
     }
 }
