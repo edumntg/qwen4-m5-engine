@@ -156,8 +156,11 @@ struct q4_engine {
     id<MTLComputePipelineState> pso_gdn_conv_b;
     id<MTLComputePipelineState> pso_gdn_delta_b;
     id<MTLComputePipelineState> pso_gdn_rms_f16_b;
+    id<MTLComputePipelineState> pso_qsa_norm_rope_b_fork;
     id<MTLComputePipelineState> pso_qsa_norm_rope_b;
+    id<MTLComputePipelineState> pso_qsa_idx_k_b_fork;
     id<MTLComputePipelineState> pso_qsa_idx_k_b;
+    id<MTLComputePipelineState> pso_qsa_attn_b_fork;
     id<MTLComputePipelineState> pso_qsa_attn_b;
     id<MTLComputePipelineState> pso_moe_router_b;
     id<MTLComputePipelineState> pso_moe_buckets;
@@ -175,15 +178,19 @@ struct q4_engine {
     id<MTLComputePipelineState> pso_gemv_q2_wide;
     id<MTLComputePipelineState> pso_argmax1_b;
     id<MTLComputePipelineState> pso_argmax2_b;
+    id<MTLComputePipelineState> pso_ple_conv_verify_fork;
     id<MTLComputePipelineState> pso_ple_conv_verify;
     id<MTLComputePipelineState> pso_ple_conv_commit;
+    id<MTLComputePipelineState> pso_gdn_conv_verify_fork;
     id<MTLComputePipelineState> pso_gdn_conv_verify;
     id<MTLComputePipelineState> pso_gdn_conv_commit;
+    id<MTLComputePipelineState> pso_gdn_delta_verify_fork;
     id<MTLComputePipelineState> pso_gdn_delta_verify;
     id<MTLComputePipelineState> pso_mtp_eh_concat;
     id<MTLComputePipelineState> pso_mtp_screen, pso_mtp_pick, pso_mtp_rerank;
     id<MTLBuffer> mtp_candidates;
     bool mtp_screen = true;
+    bool verify_forked = false;
     bool fast_vocab = false;
     std::vector<int> vocab_blocks;
 
@@ -729,8 +736,11 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         e->pso_gdn_delta_b     = make_pso(e->dev, e->lib, @"gdn_delta_rule_batch");
         e->pso_gdn_rms_f16_b   = make_pso(e->dev, e->lib, @"gdn_rms_sigmoid_to_f16_batch");
         e->pso_qsa_norm_rope_b = make_pso(e->dev, e->lib, @"qsa_qk_norm_rope_store_batch");
+        e->pso_qsa_norm_rope_b_fork = make_pso(e->dev, e->lib, @"qsa_qk_norm_rope_store_batch_fork");
         e->pso_qsa_idx_k_b     = make_pso(e->dev, e->lib, @"qsa_indexer_k_batch");
+        e->pso_qsa_idx_k_b_fork = make_pso(e->dev, e->lib, @"qsa_indexer_k_batch_fork");
         e->pso_qsa_attn_b      = make_pso(e->dev, e->lib, @"qsa_attention_gated_batch");
+        e->pso_qsa_attn_b_fork = make_pso(e->dev, e->lib, @"qsa_attention_gated_batch_fork");
         e->pso_moe_router_b    = make_pso(e->dev, e->lib, @"moe_router_select_batch");
         e->pso_moe_buckets     = make_pso(e->dev, e->lib, @"moe_build_buckets");
         e->pso_moe_grp_gu      = make_pso(e->dev, e->lib, @"moe_grouped_gate_up_swiglu");
@@ -747,10 +757,13 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         e->pso_argmax1_b          = make_pso(e->dev, e->lib, @"argmax_stage1_batch");
         e->pso_argmax2_b          = make_pso(e->dev, e->lib, @"argmax_stage2_batch");
         e->pso_ple_conv_verify    = make_pso(e->dev, e->lib, @"ple_dilated_conv_add_verify");
+        e->pso_ple_conv_verify_fork = make_pso(e->dev, e->lib, @"ple_dilated_conv_add_verify_fork");
         e->pso_ple_conv_commit    = make_pso(e->dev, e->lib, @"ple_conv_commit");
         e->pso_gdn_conv_verify    = make_pso(e->dev, e->lib, @"gdn_conv1d_silu_verify");
+        e->pso_gdn_conv_verify_fork = make_pso(e->dev, e->lib, @"gdn_conv1d_silu_verify_fork");
         e->pso_gdn_conv_commit    = make_pso(e->dev, e->lib, @"gdn_conv1d_commit");
         e->pso_gdn_delta_verify   = make_pso(e->dev, e->lib, @"gdn_delta_rule_verify");
+        e->pso_gdn_delta_verify_fork = make_pso(e->dev, e->lib, @"gdn_delta_fork");
         e->pso_mtp_eh_concat      = make_pso(e->dev, e->lib, @"mtp_eh_norm_concat_f16");
         e->pso_mtp_screen = make_pso(e->dev, e->lib, @"mtp_screen");
         e->pso_mtp_pick = make_pso(e->dev, e->lib, @"mtp_pick");
@@ -1640,7 +1653,7 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> __st
         [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_COUNT, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         if (verify_mode) {
-            [enc setComputePipelineState:e->pso_ple_conv_verify];
+            [enc setComputePipelineState:(e->verify_forked ? e->pso_ple_conv_verify_fork : e->pso_ple_conv_verify)];
             [enc setBuffer:e->b_ple_normed     offset:0 atIndex:0];
             [enc setBuffer:e->b_ple_gated      offset:0 atIndex:1];
             [enc setBuffer:L.ple_conv1d.buf    offset:L.ple_conv1d.offset atIndex:2];
@@ -1675,7 +1688,7 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> __st
                         B, Q4_HIDDEN, Q4_GDN_V_HEADS * 2, 1.0f, true);
 
         if (verify_mode) {
-            [enc setComputePipelineState:e->pso_gdn_conv_verify];
+            [enc setComputePipelineState:(e->verify_forked ? e->pso_gdn_conv_verify_fork : e->pso_gdn_conv_verify)];
             [enc setBuffer:e->b_qkvz             offset:0 atIndex:0];
             [enc setBuffer:L.ssm_conv1d.buf      offset:L.ssm_conv1d.offset atIndex:1];
             [enc setBuffer:e->gdn_conv_states[il] offset:0 atIndex:2];
@@ -1686,7 +1699,7 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> __st
             [enc dispatchThreadgroups:MTLSizeMake(Q4_GDN_CONV_DIM / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             uint32_t write_out = 1u;
-            [enc setComputePipelineState:e->pso_gdn_delta_verify];
+            [enc setComputePipelineState:(e->verify_forked ? e->pso_gdn_delta_verify_fork : e->pso_gdn_delta_verify)];
             [enc setBuffer:qkvc_dst               offset:0 atIndex:0];
             [enc setBuffer:ba_dst                 offset:0 atIndex:1];
             [enc setBuffer:L.ssm_dt.buf           offset:L.ssm_dt.offset   atIndex:2];
@@ -1737,7 +1750,7 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> __st
         encode_gemm_nax(e, enc, L.attn_v,     e->b_cur, Q4_HIDDEN, e->b_v_in,   Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM,
                         B, Q4_HIDDEN, Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM, 1.0f, true);
 
-        [enc setComputePipelineState:e->pso_qsa_idx_k_b];
+        [enc setComputePipelineState:(e->verify_forked ? e->pso_qsa_idx_k_b_fork : e->pso_qsa_idx_k_b)];
         [enc setBuffer:e->b_idx_k_raw        offset:0 atIndex:0];
         [enc setBuffer:L.idx_k_norm.buf      offset:L.idx_k_norm.offset atIndex:1];
         [enc setBuffer:e->qsa_idx_k_raw[il]  offset:0 atIndex:2];
@@ -1746,7 +1759,7 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> __st
         [enc setBytes:&B         length:4 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc setComputePipelineState:e->pso_qsa_norm_rope_b];
+        [enc setComputePipelineState:(e->verify_forked ? e->pso_qsa_norm_rope_b_fork : e->pso_qsa_norm_rope_b)];
         [enc setBuffer:e->b_q_full        offset:0 atIndex:0];
         [enc setBuffer:e->b_k_in          offset:0 atIndex:1];
         [enc setBuffer:e->b_v_in          offset:0 atIndex:2];
@@ -1759,7 +1772,7 @@ static void encode_layer_batch(q4_engine_t *e, id<MTLComputeCommandEncoder> __st
         [enc setBytes:&start_pos length:4 atIndex:9];
         [enc dispatchThreadgroups:MTLSizeMake(Q4_QSA_Q_HEADS + Q4_QSA_KV_HEADS, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        [enc setComputePipelineState:e->pso_qsa_attn_b];
+        [enc setComputePipelineState:(e->verify_forked ? e->pso_qsa_attn_b_fork : e->pso_qsa_attn_b)];
         [enc setBuffer:e->b_q_cur         offset:0 atIndex:0];
         [enc setBuffer:e->b_q_gate        offset:0 atIndex:1];
         [enc setBuffer:e->qsa_k_cache[il] offset:0 atIndex:2];
@@ -3108,7 +3121,7 @@ static inline void encode_gemv_q4_wide_h(q4_engine_t *e, id<MTLComputeCommandEnc
 static void encode_delta_verify(q4_engine_t *e, id<MTLComputeCommandEncoder> enc, int il, uint32_t B) {
     const LayerWeights &L = e->layers[il];
     uint32_t write_out = 1u + e->pending_delta, total = B + e->pending_delta;
-    [enc setComputePipelineState:e->pso_gdn_delta_verify];
+    [enc setComputePipelineState:(e->verify_forked ? e->pso_gdn_delta_verify_fork : e->pso_gdn_delta_verify)];
     [enc setBuffer:e->v_gdn_qkv_conv[il]  offset:0 atIndex:0];
     [enc setBuffer:e->v_gdn_ba[il]        offset:0 atIndex:1];
     [enc setBuffer:L.ssm_dt.buf           offset:L.ssm_dt.offset   atIndex:2];
@@ -3145,7 +3158,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
         [enc setBuffer:e->b_ple_normed      offset:0 atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_COUNT, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        [enc setComputePipelineState:e->pso_ple_conv_verify];
+        [enc setComputePipelineState:(e->verify_forked ? e->pso_ple_conv_verify_fork : e->pso_ple_conv_verify)];
         [enc setBuffer:e->b_ple_normed     offset:0 atIndex:0];
         [enc setBuffer:e->b_ple_gated      offset:0 atIndex:1];
         [enc setBuffer:L.ple_conv1d.buf    offset:L.ple_conv1d.offset atIndex:2];
@@ -3167,7 +3180,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
                             B, Q4_HIDDEN, Q4_GDN_V_HEADS * 2, 1.0f,
                             e->pending_delta * Q4_GDN_V_HEADS * 2 * sizeof(float));
 
-        [enc setComputePipelineState:e->pso_gdn_conv_verify];
+        [enc setComputePipelineState:(e->verify_forked ? e->pso_gdn_conv_verify_fork : e->pso_gdn_conv_verify)];
         [enc setBuffer:e->b_qkvz             offset:0 atIndex:0];
         [enc setBuffer:L.ssm_conv1d.buf      offset:L.ssm_conv1d.offset atIndex:1];
         [enc setBuffer:e->gdn_conv_states[il] offset:0 atIndex:2];
@@ -3195,7 +3208,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
         encode_gemv_q8_wk_h(e, enc, L.attn_k,     e->b_f16_tmp, Q4_HIDDEN, e->b_k_in,   Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM,    B, Q4_HIDDEN, Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM,    1.0f);
         encode_gemv_q8_wk_h(e, enc, L.attn_v,     e->b_f16_tmp, Q4_HIDDEN, e->b_v_in,   Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM,    B, Q4_HIDDEN, Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM,    1.0f);
 
-        [enc setComputePipelineState:e->pso_qsa_idx_k_b];
+        [enc setComputePipelineState:(e->verify_forked ? e->pso_qsa_idx_k_b_fork : e->pso_qsa_idx_k_b)];
         [enc setBuffer:e->b_idx_k_raw        offset:0 atIndex:0];
         [enc setBuffer:L.idx_k_norm.buf      offset:L.idx_k_norm.offset atIndex:1];
         [enc setBuffer:e->qsa_idx_k_raw[il]  offset:0 atIndex:2];
@@ -3204,7 +3217,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
         [enc setBytes:&B         length:4 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc setComputePipelineState:e->pso_qsa_norm_rope_b];
+        [enc setComputePipelineState:(e->verify_forked ? e->pso_qsa_norm_rope_b_fork : e->pso_qsa_norm_rope_b)];
         [enc setBuffer:e->b_q_full        offset:0 atIndex:0];
         [enc setBuffer:e->b_k_in          offset:0 atIndex:1];
         [enc setBuffer:e->b_v_in          offset:0 atIndex:2];
@@ -3217,7 +3230,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
         [enc setBytes:&start_pos length:4 atIndex:9];
         [enc dispatchThreadgroups:MTLSizeMake(Q4_QSA_Q_HEADS + Q4_QSA_KV_HEADS, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        [enc setComputePipelineState:e->pso_qsa_attn_b];
+        [enc setComputePipelineState:(e->verify_forked ? e->pso_qsa_attn_b_fork : e->pso_qsa_attn_b)];
         [enc setBuffer:e->b_q_cur         offset:0 atIndex:0];
         [enc setBuffer:e->b_q_gate        offset:0 atIndex:1];
         [enc setBuffer:e->qsa_k_cache[il] offset:0 atIndex:2];
@@ -3379,7 +3392,17 @@ static void encode_verify_head(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
                                   stride, B, Q4_HIDDEN, rows, 1.f, offset * sizeof(float));
             offset += rows;
         };
-        for (int base : e->vocab_blocks) append(base, vocab_block_size);
+        // Project consecutive weight rows together, keeping packed logits in token order.
+        const auto &blocks = e->vocab_blocks;
+        for (size_t i = 0; i < blocks.size();) {
+            int base = blocks[i++];
+            int stop = base + vocab_block_size;
+            while (i < blocks.size() && blocks[i] == stop) {
+                stop += vocab_block_size;
+                ++i;
+            }
+            append(base, stop - base);
+        }
         append(control_start, Q4_VOCAB_SIZE - control_start);
     }
     encode_gpu_argmax_batch_n(e, enc, e->b_logits, B, stride);
