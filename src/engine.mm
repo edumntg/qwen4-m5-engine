@@ -191,6 +191,7 @@ struct q4_engine {
     id<MTLBuffer> mtp_candidates;
     bool mtp_screen = true;
     bool verify_forked = false;
+    bool fork_draft = false;
     bool fast_vocab = false;
     std::vector<int> vocab_blocks;
 
@@ -2214,6 +2215,10 @@ static bool can_shorten_vocab(const q4_engine_t *e, const int32_t *ids, int n) {
     return true;
 }
 
+void q4_engine_enable_fork_draft(q4_engine_t *e) {
+    e->fork_draft = true;
+}
+
 void q4_engine_enable_fast_vocab(q4_engine_t *e) {
     e->fast_vocab = true;
 }
@@ -3531,6 +3536,7 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
         int32_t drafts[Q4_SPEC_MAX_B - 1];
         int K = 0, match_end = -1;
         int used_mtp_d0 = 0;
+        int32_t sibling = -1;
         bool engram_preloaded = false;
         bool emb_preloaded = false;
         int32_t p1 = (pos >= 1) ? history[pos - 1] : -1;
@@ -3597,13 +3603,14 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
             int32_t cur_tok = t0;
             int32_t prev_t = p1;
             int mtp_base = pos - 1 + e->mtp_pos_offset;
-            float cum_p = 1.0f;
+            float cum_p = 1.0f, last_margin = 0.0f;
             for (int d = 0; d < max_draft; ++d) {
                 float margin = 0.0f;
                 // Copies cur_tok embedding directly into b_emb[d] -> ZERO redundant disk reads in verify!
                 id<MTLBuffer> hidden = d == 0 ? e->buf_mtp_h_last : e->buf_res_hc;
                 int32_t dtok = run_mtp_draft_step(e, cur_tok, mtp_base + d, hidden, &margin,
                                                   emb_base + (size_t)d * Q4_HIDDEN);
+                last_margin = margin;
                 drafts[K++] = dtok;
                 if (d == 0) used_mtp_d0 = 1;
                 if (stats) stats->n_mtp_drafts++;
@@ -3628,6 +3635,21 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
                     cum_p *= p_d;
                     if (cum_p < -e->mtp_min_margin) break;
                 }
+            }
+            // The final two rows share their logical position and their Engram predecessors.
+            // Leave pooled index boundaries linear so a rejected leaf cannot change a pool entry.
+            if (e->fork_draft && (params->temperature <= 1e-5f || params->top_k == 1) &&
+                K + 2 <= 8 && pos + K + 1 < e->max_ctx && ((pos + K) & 3) != 3 &&
+                last_margin < 2.5f && e->mtp_draft_vocab >= 2) {
+                int32_t primary = drafts[K - 1];
+                auto scores = (const float *)e->buf_logits.contents;
+                sibling = primary == 0 ? 1 : 0;
+                for (uint32_t i = 0; i < e->mtp_draft_vocab; ++i)
+                    if ((int32_t)i != primary && scores[i] > scores[sibling]) sibling = (int32_t)i;
+                embed_lookup_row(es, sibling, emb_base + (size_t)(K + 1) * Q4_HIDDEN);
+                int32_t previous = K == 1 ? t0 : drafts[K - 2];
+                int32_t before = K == 1 ? p1 : K == 2 ? t0 : drafts[K - 3];
+                engram_lookup_sync(es, sibling, previous, before, ple_base + (size_t)(K + 1) * Q4_HIDDEN);
             }
             // Fetch the final draft token's embedding into b_emb[K] (hits 4096-entry cache!) while waiting for Engram
             embed_lookup_row(es, drafts[K - 1], emb_base + (size_t)K * Q4_HIDDEN);
@@ -3666,12 +3688,14 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
         }
 
         // 2. Target Verification Phase: B = K + 1 tokens in ONE GPU pass!
-        int B = K + 1;
+        int B = K + 1 + (sibling >= 0);
         if (B > Q4_SPEC_FAST_B && e->b_argmax_out.length < (size_t)B * 4)
             resize_verify_buffers(e, Q4_SPEC_MAX_B);
         int32_t vtoks[Q4_SPEC_MAX_B];
         vtoks[0] = history[pos];
         for (int d = 0; d < K; ++d) vtoks[d + 1] = drafts[d];
+
+        if (sibling >= 0) vtoks[K + 1] = sibling;
 
         // The suffix match covers both predecessors, so every (t,t-1,t-2)
         // window has identical Engram rows, including the first input token.
@@ -3708,7 +3732,9 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
         bool greedy = params->temperature <= 1e-5f || params->top_k == 1;
         bool shortened = e->fast_vocab && greedy && B <= Q4_SPEC_FAST_B &&
                          can_shorten_vocab(e, vtoks, B);
+        e->verify_forked = sibling >= 0;
         run_target_verify_batch(e, vtoks, B, pos, p1, p2, engram_preloaded, emb_preloaded, shortened, greedy);
+        e->verify_forked = false;
         double tv1 = eng_now_ms();
         if (stats) stats->verify_ms += (tv1 - tv0);
 
@@ -3736,10 +3762,29 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
                 else break;
             }
         }
+        bool took_sibling = sibling >= 0 && n_acc == K - 1 && out_tokens[n_emit - 1] == sibling &&
+                            sibling != Q4_EOS_TOKEN_ID && sibling != Q4_PAD_TOKEN_ID;
+        if (took_sibling) {
+            ++n_acc;
+            // Future attention and pending MTP pairs use consecutive logical positions.
+            size_t leaf = pos + K;
+            for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
+                if (q4_is_gdn_layer(il)) continue;
+                auto copy_row = [&](id<MTLBuffer> buf, size_t width) {
+                    auto dst = (uint8_t *)buf.contents + leaf * width;
+                    memcpy(dst, dst + width, width);
+                };
+                size_t kv_bytes = Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM * sizeof(__fp16);
+                copy_row(e->qsa_k_cache[il], kv_bytes);
+                copy_row(e->qsa_v_cache[il], kv_bytes);
+                copy_row(e->qsa_idx_k_raw[il], Q4_QSA_IDX_HEAD_DIM * sizeof(__fp16));
+            }
+            memcpy(emb_base + (size_t)K * Q4_HIDDEN, emb_base + (size_t)(K + 1) * Q4_HIDDEN, Q4_HIDDEN * sizeof(float));
+        }
         if (n_acc == K && out_tokens[n_emit - 1] != Q4_EOS_TOKEN_ID &&
             out_tokens[n_emit - 1] != Q4_PAD_TOKEN_ID) {
             // ALL K drafts accepted -> free bonus token from position K!
-            int32_t bonus = greedy ? gids[K] : q4_sample_token(blog + (size_t)K * Q4_VOCAB_SIZE, params, rng_state);
+            int32_t bonus = greedy ? gids[K + took_sibling] : q4_sample_token(blog + (size_t)K * Q4_VOCAB_SIZE, params, rng_state);
             out_tokens[n_emit++] = bonus;
         }
         int n_keep = n_emit; // leave the last emitted token for the next step
@@ -3752,7 +3797,7 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
         double tc0 = eng_now_ms();
         const float *res_hc_all = (const float *)e->b_res_hc.contents;
         const float *emb_all    = (const float *)e->b_emb.contents;
-        memcpy(e->buf_mtp_h_last.contents, res_hc_all + (size_t)(n_keep - 1) * Q4_HC_DIM, Q4_HC_DIM * 4);
+        memcpy(e->buf_mtp_h_last.contents, res_hc_all + (size_t)(n_keep - 1 + took_sibling) * Q4_HC_DIM, Q4_HC_DIM * 4);
 
         if (e->has_mtp && mode >= 1 && pos >= 1) {
             // A queue flush reuses b_res_hc for up to 64 MTP projections.
@@ -3774,7 +3819,7 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
         }
         bool defer = mode >= 1 && e->has_mtp && remaining > n_emit + 1 &&
                      out_tokens[n_emit - 1] != Q4_EOS_TOKEN_ID && out_tokens[n_emit - 1] != Q4_PAD_TOKEN_ID;
-        commit_verified_states(e, n_keep, B, defer);
+        commit_verified_states(e, took_sibling ? B : n_keep, B, defer);
         double tc1 = eng_now_ms();
 
         if (stats) {

@@ -96,6 +96,7 @@ void q4_engine_set_mtp_screen(q4_engine_t *eng, int enable);
 void q4_engine_set_mtp_vocab(q4_engine_t *eng, uint32_t draft_vocab);
 
 // Experimental approximation. Enable before prefill, for greedy verification only.
+void q4_engine_enable_fork_draft(q4_engine_t *eng);
 void q4_engine_enable_fast_vocab(q4_engine_t *eng);
 // Enable long verified prompt copies in hybrid mode before prefill.
 void q4_engine_enable_copy(q4_engine_t *eng);
