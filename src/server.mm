@@ -742,7 +742,10 @@ int q4_server_run(q4_engine_t *eng,
                 if ([req[@"stream"] respondsToSelector:@selector(boolValue)]) {
                     stream = [req[@"stream"] boolValue];
                 }
-                double temp_d = 0.0, top_p_d = 0.95, top_k_d = 20.0;
+                bool has_req_tools = [req[@"tools"] isKindOfClass:[NSArray class]] && [(NSArray *)req[@"tools"] count] > 0;
+                // In agentic tool-calling requests, default to mild sampling (0.4) if caller omitted temperature,
+                // because Qwen4 at pure greedy 0.0 on 9K+ tool prompts can enter multi-sentence repetition loops.
+                double temp_d = has_req_tools ? 0.4 : 0.0, top_p_d = 0.95, top_k_d = 20.0;
                 int max_new = 2048;
                 if ([req[@"temperature"] respondsToSelector:@selector(doubleValue)]) temp_d = [req[@"temperature"] doubleValue];
                 if ([req[@"top_p"] respondsToSelector:@selector(doubleValue)])       top_p_d = [req[@"top_p"] doubleValue];
@@ -964,7 +967,10 @@ int q4_server_run(q4_engine_t *eng,
                 std::string tool_buf;
                 bool in_tool_call = false;
                 float saved_fsd_gap = q4_engine_get_fsd_gap(eng);
-                int spec_k_draft = (saved_fsd_gap > 0.0f) ? 7 : 5;
+                // Keep 100% lossless target verification for agentic tool-calling requests so
+                // relaxed FSD can never nudge <tool_call> decisions into prose loops!
+                if (has_req_tools && saved_fsd_gap > 0.0f) q4_engine_set_fsd_gap(eng, 0.0f);
+                int spec_k_draft = (!has_req_tools && saved_fsd_gap > 0.0f) ? 7 : 5;
                 std::vector<ParsedToolCall> tool_calls;
                 char piece[512];
 
@@ -1008,15 +1014,21 @@ int q4_server_run(q4_engine_t *eng,
                 auto emit_visible_text = [&](const std::string &txt) -> bool {
                     if (txt.empty()) return true;
                     text_accum += txt;
-                    // Anti-repetition loop guard: if the last 40..120 chars repeat 3x in a row, stop cleanly!
-                    if (text_accum.size() >= 120) {
-                        for (size_t pat = 24; pat <= 96; pat += 8) {
-                            if (text_accum.size() >= pat * 3) {
-                                size_t n = text_accum.size();
-                                if (text_accum.compare(n - pat, pat, text_accum, n - 2 * pat, pat) == 0 &&
-                                    text_accum.compare(n - pat, pat, text_accum, n - 3 * pat, pat) == 0) {
-                                    finished = true;
-                                    return false;
+                    // General anti-repetition loop guard: detects repeated phrases/paragraphs of ANY length (24..800 chars)
+                    if (text_accum.size() >= 64) {
+                        size_t n = text_accum.size();
+                        const size_t key_len = 24;
+                        std::string tail_key = text_accum.substr(n - key_len);
+                        size_t prev = text_accum.rfind(tail_key, n - key_len - 1);
+                        if (prev != std::string::npos) {
+                            size_t pat = (n - key_len) - prev;
+                            if (pat >= 24 && pat <= 800 && n >= pat * 2 + 16) {
+                                if (text_accum.compare(n - pat, pat, text_accum, n - 2 * pat, pat) == 0) {
+                                    // Stop cleanly on 2nd exact full-paragraph repeat (>=80 chars) or 3rd short repeat
+                                    if (pat >= 80 || (n >= pat * 3 && text_accum.compare(n - pat, pat, text_accum, n - 3 * pat, pat) == 0)) {
+                                        finished = true;
+                                        return false;
+                                    }
                                 }
                             }
                         }
@@ -1107,7 +1119,7 @@ int q4_server_run(q4_engine_t *eng,
                                 tool_buf += pending_visible.substr(0, cp);
                                 pending_visible.erase(0, cp + tc_close.size());
                                 in_tool_call = false;
-                                if (saved_fsd_gap > 0.0f) q4_engine_set_fsd_gap(eng, saved_fsd_gap);
+                                if (!has_req_tools && saved_fsd_gap > 0.0f) q4_engine_set_fsd_gap(eng, saved_fsd_gap);
                                 ParsedToolCall ptc;
                                 if (parse_qwen_tool_call(tool_buf, (int)tool_calls.size(), ptc)) {
                                     int tc_idx = (int)tool_calls.size();
