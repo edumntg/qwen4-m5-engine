@@ -31,6 +31,31 @@ static double srv_now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 }
 
+static void srv_timestamp(char *buf, size_t sz) {
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    strftime(buf, sz, "%H:%M:%S", &tmv);
+}
+
+struct ServerMetrics {
+    uint64_t req_seq                 = 0;
+    uint64_t requests_v1_total       = 0;
+    uint64_t requests_chat_total     = 0;
+    uint64_t requests_errors_total   = 0;
+    uint64_t requests_in_flight      = 0;
+    uint64_t prompt_tokens_total     = 0;
+    uint64_t completion_tokens_total = 0;
+    uint64_t tool_calls_total        = 0;
+    uint64_t prefix_cache_hits_total = 0;
+    double   last_prefill_tps        = 0.0;
+    double   last_decode_tps         = 0.0;
+    double   last_tok_per_step       = 0.0;
+    double   last_spec_acc_ratio     = 0.0;
+    double   last_prefill_ms         = 0.0;
+    double   last_decode_ms          = 0.0;
+};
+
 static bool send_all(int fd, const char *buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -515,7 +540,9 @@ int q4_server_run(q4_engine_t *eng,
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const char *bind_env = getenv("Q4_BIND_HOST");
+    bool bind_all = (bind_env && strcmp(bind_env, "0.0.0.0") == 0);
+    addr.sin_addr.s_addr = htonl(bind_all ? INADDR_ANY : INADDR_LOOPBACK);
     addr.sin_port = htons((uint16_t)port);
 
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -533,8 +560,10 @@ int q4_server_run(q4_engine_t *eng,
     q4_engine_memory_stats(eng, &rss_gb, &gpu_gb);
     printf("\n========================================================================\n");
     printf("  Qwen4-35B-A3B (+ 20B Engram) — Bare-Metal M5 Chat UI\n");
-    printf("  Open:  http://127.0.0.1:%d  (Chat UI)\n", port);
-    printf("  API:   http://127.0.0.1:%d/v1 (OpenAI-compatible for OpenCode / Cline / Aider)\n", port);
+    printf("  Open:    http://127.0.0.1:%d  (Chat UI)\n", port);
+    printf("  API:     http://127.0.0.1:%d/v1 (OpenAI-compatible for OpenCode / Cline / Aider)\n", port);
+    printf("  Metrics: http://127.0.0.1:%d/metrics (Prometheus / OTel)\n", port);
+    printf("  Bind:    %s:%d\n", bind_all ? "0.0.0.0" : "127.0.0.1", port);
     printf("  Mem:   Metal GPU %.2f GB | Host RSS %.2f GB | Engram streamed\n", gpu_gb, rss_gb);
     printf("  Press Ctrl+C to stop.\n");
     printf("========================================================================\n\n");
@@ -547,6 +576,8 @@ int q4_server_run(q4_engine_t *eng,
     uint64_t rng = 42;
 
     std::vector<int32_t> turn_toks((size_t)max_ctx, 0);
+    ServerMetrics metrics;
+    char ts_buf[16];
 
     for (;;) {
         struct sockaddr_in caddr;
@@ -575,6 +606,100 @@ int q4_server_run(q4_engine_t *eng,
                 "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
                 "Connection: close\r\n\r\n";
             send_all(cfd, opt, strlen(opt));
+            close(cfd);
+            continue;
+        }
+
+        if (method == "GET" && path == "/health") {
+            const char *ok = "{\"status\":\"ok\"}";
+            send_http_response(cfd, 200, "OK", "application/json", ok, strlen(ok));
+            close(cfd);
+            continue;
+        }
+
+        if (method == "GET" && path == "/metrics") {
+            double r_gb = 0, g_gb = 0, eng_ms = 0;
+            uint64_t eng_reads = 0;
+            q4_engine_memory_stats(eng, &r_gb, &g_gb);
+            q4_engine_engram_stats(eng, &eng_reads, &eng_ms);
+            char mbuf[4096];
+            int mlen = snprintf(mbuf, sizeof(mbuf),
+                "# HELP qwen4_requests_total Total inference requests served\n"
+                "# TYPE qwen4_requests_total counter\n"
+                "qwen4_requests_total{endpoint=\"v1_chat_completions\"} %llu\n"
+                "qwen4_requests_total{endpoint=\"api_chat\"} %llu\n"
+                "# HELP qwen4_requests_errors_total Total failed requests\n"
+                "# TYPE qwen4_requests_errors_total counter\n"
+                "qwen4_requests_errors_total %llu\n"
+                "# HELP qwen4_requests_in_flight Currently active inference requests\n"
+                "# TYPE qwen4_requests_in_flight gauge\n"
+                "qwen4_requests_in_flight %llu\n"
+                "# HELP qwen4_prompt_tokens_total Total prompt tokens processed\n"
+                "# TYPE qwen4_prompt_tokens_total counter\n"
+                "qwen4_prompt_tokens_total %llu\n"
+                "# HELP qwen4_completion_tokens_total Total completion tokens generated\n"
+                "# TYPE qwen4_completion_tokens_total counter\n"
+                "qwen4_completion_tokens_total %llu\n"
+                "# HELP qwen4_tool_calls_total Total tool calls emitted\n"
+                "# TYPE qwen4_tool_calls_total counter\n"
+                "qwen4_tool_calls_total %llu\n"
+                "# HELP qwen4_prefix_cache_hits_total Total KV/GDN prefix cache hits\n"
+                "# TYPE qwen4_prefix_cache_hits_total counter\n"
+                "qwen4_prefix_cache_hits_total %llu\n"
+                "# HELP qwen4_prefill_tokens_per_second Last request prefill throughput (tok/s)\n"
+                "# TYPE qwen4_prefill_tokens_per_second gauge\n"
+                "qwen4_prefill_tokens_per_second %.2f\n"
+                "# HELP qwen4_decode_tokens_per_second Last request decode throughput (tok/s)\n"
+                "# TYPE qwen4_decode_tokens_per_second gauge\n"
+                "qwen4_decode_tokens_per_second %.2f\n"
+                "# HELP qwen4_spec_tokens_per_step Last request speculative tokens per verify step\n"
+                "# TYPE qwen4_spec_tokens_per_step gauge\n"
+                "qwen4_spec_tokens_per_step %.3f\n"
+                "# HELP qwen4_spec_acceptance_ratio Last request speculative draft acceptance ratio\n"
+                "# TYPE qwen4_spec_acceptance_ratio gauge\n"
+                "qwen4_spec_acceptance_ratio %.4f\n"
+                "# HELP qwen4_last_prefill_ms Last request prefill latency (ms)\n"
+                "# TYPE qwen4_last_prefill_ms gauge\n"
+                "qwen4_last_prefill_ms %.2f\n"
+                "# HELP qwen4_last_decode_ms Last request decode latency (ms)\n"
+                "# TYPE qwen4_last_decode_ms gauge\n"
+                "qwen4_last_decode_ms %.2f\n"
+                "# HELP qwen4_context_tokens_used Current context tokens in KV/GDN state\n"
+                "# TYPE qwen4_context_tokens_used gauge\n"
+                "qwen4_context_tokens_used %d\n"
+                "# HELP qwen4_context_tokens_max Configured maximum context length\n"
+                "# TYPE qwen4_context_tokens_max gauge\n"
+                "qwen4_context_tokens_max %d\n"
+                "# HELP qwen4_gpu_memory_gb Metal GPU allocated memory (GB)\n"
+                "# TYPE qwen4_gpu_memory_gb gauge\n"
+                "qwen4_gpu_memory_gb %.3f\n"
+                "# HELP qwen4_rss_memory_gb Host process RSS memory (GB)\n"
+                "# TYPE qwen4_rss_memory_gb gauge\n"
+                "qwen4_rss_memory_gb %.3f\n"
+                "# HELP qwen4_engram_nvme_reads_total Total NVMe Engram table reads\n"
+                "# TYPE qwen4_engram_nvme_reads_total counter\n"
+                "qwen4_engram_nvme_reads_total %llu\n"
+                "# HELP qwen4_engram_nvme_ms_total Cumulative NVMe Engram read time (ms)\n"
+                "# TYPE qwen4_engram_nvme_ms_total counter\n"
+                "qwen4_engram_nvme_ms_total %.2f\n",
+                (unsigned long long)metrics.requests_v1_total,
+                (unsigned long long)metrics.requests_chat_total,
+                (unsigned long long)metrics.requests_errors_total,
+                (unsigned long long)metrics.requests_in_flight,
+                (unsigned long long)metrics.prompt_tokens_total,
+                (unsigned long long)metrics.completion_tokens_total,
+                (unsigned long long)metrics.tool_calls_total,
+                (unsigned long long)metrics.prefix_cache_hits_total,
+                metrics.last_prefill_tps,
+                metrics.last_decode_tps,
+                metrics.last_tok_per_step,
+                metrics.last_spec_acc_ratio,
+                metrics.last_prefill_ms,
+                metrics.last_decode_ms,
+                cur_pos, max_ctx,
+                g_gb, r_gb,
+                (unsigned long long)eng_reads, eng_ms);
+            send_http_response(cfd, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", mbuf, (size_t)mlen);
             close(cfd);
             continue;
         }
@@ -642,15 +767,36 @@ int q4_server_run(q4_engine_t *eng,
                     }
                 }
 
+                uint64_t req_id = ++metrics.req_seq;
+                metrics.requests_v1_total++;
+                metrics.requests_in_flight++;
+                NSArray *req_msgs = [req[@"messages"] isKindOfClass:[NSArray class]] ? req[@"messages"] : nil;
+                NSArray *req_tools = [req[@"tools"] isKindOfClass:[NSArray class]] ? req[@"tools"] : nil;
+                srv_timestamp(ts_buf, sizeof(ts_buf));
+                printf("[%s] [req #%llu] POST %s | model=%s msgs=%lu tools=%lu stream=%s temp=%.2f max_tokens=%d\n",
+                       ts_buf, (unsigned long long)req_id, path.c_str(), req_model.c_str(),
+                       (unsigned long)(req_msgs ? req_msgs.count : 0),
+                       (unsigned long)(req_tools ? req_tools.count : 0),
+                       stream ? "true" : "false", temp_d, max_new);
+                fflush(stdout);
+
                 std::string full_prompt = build_qwen_chatml_from_openai(req, think);
                 int n_prompt = q4_tokenizer_encode(tok, full_prompt.c_str(), turn_toks.data(), max_ctx - 1);
                 if (n_prompt <= 0) {
+                    metrics.requests_errors_total++;
+                    metrics.requests_in_flight--;
                     const char *err = "{\"error\":{\"message\":\"Tokenization failed\",\"type\":\"invalid_request_error\"}}";
                     send_http_response(cfd, 400, "Bad Request", "application/json", err, strlen(err));
                     close(cfd);
                     continue;
                 }
                 if (n_prompt >= max_ctx - 8) {
+                    metrics.requests_errors_total++;
+                    metrics.requests_in_flight--;
+                    srv_timestamp(ts_buf, sizeof(ts_buf));
+                    printf("[%s] [req #%llu] ERROR prompt (%d tok) exceeds max_ctx (%d)\n",
+                           ts_buf, (unsigned long long)req_id, n_prompt, max_ctx);
+                    fflush(stdout);
                     const char *err = "{\"error\":{\"message\":\"Prompt exceeds context length. Restart server with larger --ctx (e.g. --ctx 16384).\",\"type\":\"invalid_request_error\"}}";
                     send_http_response(cfd, 400, "Bad Request", "application/json", err, strlen(err));
                     close(cfd);
@@ -711,6 +857,12 @@ int q4_server_run(q4_engine_t *eng,
                 const float *logits = q4_engine_prefill(eng, turn_toks.data() + delta_start, n_delta, cur_pos, prev1, prev2);
                 double pf_ms = srv_now_ms() - t_pf0;
                 double pf_tps = (pf_ms > 0.01) ? ((double)n_delta / (pf_ms * 1e-3)) : 0.0;
+                if (prefix_hit) metrics.prefix_cache_hits_total++;
+                srv_timestamp(ts_buf, sizeof(ts_buf));
+                printf("[%s] [req #%llu] prefill %s %d/%d tok in %.1f ms (%.1f tok/s) -> serving...\n",
+                       ts_buf, (unsigned long long)req_id, prefix_hit ? "cache-hit" : "fresh",
+                       n_delta, n_prompt, pf_ms, pf_tps);
+                fflush(stdout);
 
                 for (int i = 0; i < n_delta; ++i) history[(size_t)(cur_pos + i)] = turn_toks[(size_t)(delta_start + i)];
                 cur_pos += n_delta;
@@ -865,6 +1017,11 @@ int q4_server_run(q4_engine_t *eng,
                                 if (parse_qwen_tool_call(tool_buf, (int)tool_calls.size(), ptc)) {
                                     int tc_idx = (int)tool_calls.size();
                                     tool_calls.push_back(ptc);
+                                    srv_timestamp(ts_buf, sizeof(ts_buf));
+                                    std::string arg_prev = ptc.arguments.size() > 80 ? (ptc.arguments.substr(0, 80) + "...") : ptc.arguments;
+                                    printf("[%s] [req #%llu] tool_call #%d: %s(%s)\n",
+                                           ts_buf, (unsigned long long)req_id, tc_idx, ptc.name.c_str(), arg_prev.c_str());
+                                    fflush(stdout);
                                     if (!emit_tool_call_sse(ptc, tc_idx)) return false;
                                 } else {
                                     // Malformed tool call fallback: emit raw text
@@ -1014,11 +1171,26 @@ int q4_server_run(q4_engine_t *eng,
                     send_http_response(cfd, 200, "OK", "application/json", resp.data(), resp.size());
                 }
 
-                printf("[v1/chat] %s prefill %d/%d tok (%.1f tok/s) | decode %d tok (%.2f tok/s, %.2f tok/step) | tools=%zu | ctx %d/%d\n",
-                       prefix_hit ? "cache-hit" : "fresh",
-                       n_delta, n_prompt, pf_tps, dec_steps, dec_tps,
-                       sstats.n_steps > 0 ? (double)sstats.n_emitted / (double)sstats.n_steps : 1.0,
-                       tool_calls.size(), cur_pos, max_ctx);
+                double tok_step = sstats.n_steps > 0 ? (double)sstats.n_emitted / (double)sstats.n_steps : 1.0;
+                double acc_ratio = sstats.n_proposed > 0 ? (double)sstats.n_accepted / (double)sstats.n_proposed : 0.0;
+                metrics.requests_in_flight--;
+                metrics.prompt_tokens_total     += (uint64_t)n_delta;
+                metrics.completion_tokens_total += (uint64_t)dec_steps;
+                metrics.tool_calls_total        += (uint64_t)tool_calls.size();
+                metrics.last_prefill_tps         = pf_tps;
+                metrics.last_decode_tps          = dec_tps;
+                metrics.last_tok_per_step        = tok_step;
+                metrics.last_spec_acc_ratio      = acc_ratio;
+                metrics.last_prefill_ms          = pf_ms;
+                metrics.last_decode_ms           = dec_ms;
+
+                double r_gb_end = 0, g_gb_end = 0;
+                q4_engine_memory_stats(eng, &r_gb_end, &g_gb_end);
+                srv_timestamp(ts_buf, sizeof(ts_buf));
+                printf("[%s] [req #%llu] done | decode %d tok in %.1f ms (%.2f tok/s, %.2f tok/step, acc=%.0f%%) | finish=%s tools=%zu | ctx=%d/%d | gpu=%.2f GB%s\n",
+                       ts_buf, (unsigned long long)req_id, dec_steps, dec_ms, dec_tps, tok_step,
+                       acc_ratio * 100.0, finish_reason, tool_calls.size(), cur_pos, max_ctx, g_gb_end,
+                       client_ok ? "" : " [client-closed]");
                 fflush(stdout);
             }
             close(cfd);
@@ -1287,8 +1459,19 @@ int q4_server_run(q4_engine_t *eng,
                 send_all(cfd, done_ev, (size_t)dlen);
             }
 
-            printf("[chat] prefill %d tok (%.1f tok/s) | decode %d tok (%.2f tok/s, %.2f tok/step) | ctx %d/%d%s\n",
-                   n_turn, pf_tps, dec_steps, dec_tps,
+            metrics.requests_chat_total++;
+            metrics.prompt_tokens_total     += (uint64_t)n_turn;
+            metrics.completion_tokens_total += (uint64_t)dec_steps;
+            metrics.last_prefill_tps         = pf_tps;
+            metrics.last_decode_tps          = dec_tps;
+            metrics.last_tok_per_step        = sstats.n_steps > 0 ? (double)sstats.n_emitted / (double)sstats.n_steps : 1.0;
+            metrics.last_spec_acc_ratio      = sstats.n_proposed > 0 ? (double)sstats.n_accepted / (double)sstats.n_proposed : 0.0;
+            metrics.last_prefill_ms          = pf_ms;
+            metrics.last_decode_ms           = dec_ms;
+
+            srv_timestamp(ts_buf, sizeof(ts_buf));
+            printf("[%s] [chat] prefill %d tok (%.1f tok/s) | decode %d tok (%.2f tok/s, %.2f tok/step) | ctx %d/%d%s\n",
+                   ts_buf, n_turn, pf_tps, dec_steps, dec_tps,
                    sstats.n_steps > 0 ? (double)sstats.n_emitted / (double)sstats.n_steps : 1.0,
                    cur_pos, max_ctx,
                    client_ok ? "" : " [stopped]");

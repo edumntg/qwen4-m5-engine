@@ -1,0 +1,70 @@
+# Docker Compose observability stack for Qwen4-35B-A3B on Apple M5.
+#
+# Note on Apple Silicon & Metal 4:
+# Docker containers on macOS run inside a Linux VM and cannot access Apple M5's
+# Metal 4 GPU or Neural Accelerators directly. Therefore, `qwen4_m5` runs natively
+# on macOS (at full ~95-120 tok/s Metal 4 speed) while Docker manages the optional
+# OpenTelemetry Collector + Prometheus + Grafana stack via `host.docker.internal:8080/metrics`.
+#
+# Usage:
+#   ./scripts/run.sh                    # Start bare-metal M5 server with live logs
+#   ./scripts/run.sh --observability    # Start M5 server + Docker OTel/Prometheus/Grafana stack
+#   docker compose --profile observability up -d
+#   docker compose --profile observability down
+
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.114.0
+    container_name: qwen4-otel-collector
+    profiles: ["observability"]
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+      - "8889:8889"   # Prometheus exporter
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: qwen4-prometheus
+    profiles: ["observability"]
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=7d"
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - otel-collector
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: qwen4-grafana
+    profiles: ["observability"]
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/qwen4_m5.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  prometheus_data:
+  grafana_data:

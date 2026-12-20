@@ -71,3 +71,13 @@ build/bench_recurrent: benchmarks/recurrent.mm src/engine.mm src/engine.h src/ex
 
 bench-recurrent: build/bench_recurrent build/bench_guard
 	./build/bench_guard ./build/bench_recurrent
+
+.PHONY: up up-observability down
+up: build/qwen4_m5
+	./scripts/run.sh
+
+up-observability: build/qwen4_m5
+	./scripts/run.sh --observability
+
+down:
+	docker compose --profile observability down

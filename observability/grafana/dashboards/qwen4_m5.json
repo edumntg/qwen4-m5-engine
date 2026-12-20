@@ -1,0 +1,94 @@
+{
+  "title": "Qwen4-35B-A3B on Apple M5 (Metal 4)",
+  "uid": "qwen4-m5-engine",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "2s",
+  "style": "dark",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Decode Speed (tok/s)",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "qwen4_decode_tokens_per_second{job=\"qwen4_m5_direct\"}", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "none", "decimals": 1, "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "orange", "value": null }, { "color": "green", "value": 70 }] } } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Prefill Speed (tok/s)",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "qwen4_prefill_tokens_per_second{job=\"qwen4_m5_direct\"}", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "none", "decimals": 1, "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] } } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Speculative tok/step",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "qwen4_spec_tokens_per_step{job=\"qwen4_m5_direct\"}", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "none", "decimals": 2 } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Metal GPU Memory (GB)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "qwen4_gpu_memory_gb{job=\"qwen4_m5_direct\"}", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "none", "decimals": 2, "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 11.2 }, { "color": "red", "value": 11.7 }] } } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Throughput Over Time (Decode & Prefill tok/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "qwen4_decode_tokens_per_second{job=\"qwen4_m5_direct\"}", "legendFormat": "Decode tok/s", "refId": "A" },
+        { "expr": "qwen4_prefill_tokens_per_second{job=\"qwen4_m5_direct\"}", "legendFormat": "Prefill tok/s", "refId": "B" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Speculative Decoding (tok/step & Acceptance %)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "qwen4_spec_tokens_per_step{job=\"qwen4_m5_direct\"}", "legendFormat": "tok/step", "refId": "A" },
+        { "expr": "qwen4_spec_acceptance_ratio{job=\"qwen4_m5_direct\"} * 100", "legendFormat": "Acceptance %", "refId": "B" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Context Usage & Memory (Metal GPU GB / Host RSS GB)",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "qwen4_context_tokens_used{job=\"qwen4_m5_direct\"}", "legendFormat": "Context Tokens Used", "refId": "A" },
+        { "expr": "qwen4_gpu_memory_gb{job=\"qwen4_m5_direct\"}", "legendFormat": "Metal GPU (GB)", "refId": "B" },
+        { "expr": "qwen4_rss_memory_gb{job=\"qwen4_m5_direct\"}", "legendFormat": "Host RSS (GB)", "refId": "C" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Requests, Tool Calls, Cache Hits & NVMe Engram Reads",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(qwen4_requests_total{job=\"qwen4_m5_direct\"})", "legendFormat": "Total Requests", "refId": "A" },
+        { "expr": "qwen4_tool_calls_total{job=\"qwen4_m5_direct\"}", "legendFormat": "Tool Calls", "refId": "B" },
+        { "expr": "qwen4_prefix_cache_hits_total{job=\"qwen4_m5_direct\"}", "legendFormat": "KV/GDN Cache Hits", "refId": "C" },
+        { "expr": "rate(qwen4_engram_nvme_reads_total{job=\"qwen4_m5_direct\"}[30s])", "legendFormat": "Engram NVMe reads/s", "refId": "D" }
+      ]
+    }
+  ]
+}

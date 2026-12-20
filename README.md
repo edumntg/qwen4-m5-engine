@@ -223,3 +223,18 @@ mkdir -p ~/.config/opencode
 cp examples/opencode.json ~/.config/opencode/opencode.json
 opencode
 ```
+
+## Live Logs, Prometheus `/metrics`, and Docker Observability Stack (OTel + Prometheus + Grafana)
+
+Because Docker containers on macOS run inside a Linux VM and cannot access Apple M5's Metal 4 GPU directly, `qwen4_m5` runs natively on macOS (at full Metal 4 speed) and exposes live structured logs plus a zero-dependency Prometheus `/metrics` endpoint (`GET /metrics`, `GET /health`), while Docker Compose runs the optional **OpenTelemetry Collector + Prometheus + Grafana** stack:
+
+```bash
+# Native M5 server with live request/prefill/tool_call/decode logs:
+./scripts/run.sh          # or: make up
+
+# Native M5 server + Docker OTel Collector + Prometheus + Grafana dashboard:
+./scripts/run.sh --observability   # or: make up-observability
+# -> Grafana:    http://127.0.0.1:3000  (admin / admin, auto-provisioned Qwen4 M5 dashboard)
+# -> Prometheus: http://127.0.0.1:9090
+# -> Metrics:    http://127.0.0.1:8080/metrics
+```
