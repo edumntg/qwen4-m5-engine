@@ -62,7 +62,8 @@ static void print_usage(const char *prog) {
         "  --mtp-vocab <n> Limit MTP draft rows only (0 for full vocabulary)\n"
         "  --mtp-pos-off <0|1> MTP RoPE position offset (default: 0)\n"
         "  --mtp-margin <f>    Adaptive MTP confidence early-stop margin (default: 1.4, 0 = off)\n"
-        "  --serve      Launch lightweight local Chat Web-App (streaming SSE + tok/s)\n"
+        "  --serve      Launch lightweight local Chat UI + OpenAI API (Agentic Fast+Smart default)\n"
+        "  --lossless   Disable Fast+Smart defaults in --serve (strict 100%% lossless greedy)\n"
         "  --port <n>   HTTP port for --serve (default: 8080)\n"
         "  --web <path> Path to web UI HTML file (default: web/index.html)\n",
         prog);
@@ -81,6 +82,11 @@ int main(int argc, char **argv) {
     int profile_spec = 0;
     int serve_mode = 0;
     int serve_port = 8080;
+    int lossless_flag = 0;
+    int ctx_explicit = 0;
+    int spec_explicit = 0;
+    int fsd_explicit = 0;
+    int margin_explicit = 0;
     int spec_mode  = 2;     // -1=off, 0=ngram, 1=mtp, 2=hybrid
     int max_draft  = 5;
     int mtp_q2_lm  = 0;
@@ -112,7 +118,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) gp.temperature = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) gp.top_k = atoi(argv[++i]);
         else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) gp.top_p = (float)atof(argv[++i]);
-        else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) gp.max_ctx = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) { gp.max_ctx = atoi(argv[++i]); ctx_explicit = 1; }
         else if (strcmp(argv[i], "--raw") == 0) raw_mode = 1;
         else if (strcmp(argv[i], "--think") == 0) no_think = 0;
         else if (strcmp(argv[i], "--no-think") == 0) no_think = 1;
@@ -135,6 +141,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-spec") == 0) spec_mode = -1;
         else if (strcmp(argv[i], "--spec") == 0 && i + 1 < argc) {
             const char *m = argv[++i];
+            spec_explicit = 1;
             if (strcmp(m, "off") == 0 || strcmp(m, "-1") == 0) spec_mode = -1;
             else if (strcmp(m, "ngram") == 0 || strcmp(m, "0") == 0) spec_mode = 0;
             else if (strcmp(m, "mtp") == 0 || strcmp(m, "1") == 0) spec_mode = 1;
@@ -147,18 +154,37 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--moe-budget") == 0 && i + 1 < argc) moe_budget = atoi(argv[++i]);
         else if (strcmp(argv[i], "--moe-topk") == 0 && i + 1 < argc) moe_topk = atoi(argv[++i]);
         else if (strcmp(argv[i], "--moe-topp") == 0 && i + 1 < argc) moe_topp = (float)atof(argv[++i]);
-        else if (strcmp(argv[i], "--fsd-gap") == 0 && i + 1 < argc) fsd_gap = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--fsd-gap") == 0 && i + 1 < argc) { fsd_gap = (float)atof(argv[++i]); fsd_explicit = 1; }
         else if (strcmp(argv[i], "--fsd-crit") == 0 && i + 1 < argc) fsd_crit = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--mtp-dense") == 0) mtp_screen = 0;
         else if (strcmp(argv[i], "--mtp-q2") == 0) mtp_q2_lm = 1;
         else if (strcmp(argv[i], "--mtp-pos-off") == 0 && i + 1 < argc) mtp_pos_off = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--mtp-margin") == 0 && i + 1 < argc) mtp_margin = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--mtp-margin") == 0 && i + 1 < argc) { mtp_margin = (float)atof(argv[++i]); margin_explicit = 1; }
         else if (strcmp(argv[i], "--mtp-vocab") == 0 && i + 1 < argc) mtp_vocab = atoi(argv[++i]);
         else if (strcmp(argv[i], "--serve") == 0) serve_mode = 1;
+        else if (strcmp(argv[i], "--lossless") == 0) lossless_flag = 1;
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) serve_port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--web") == 0 && i + 1 < argc) web_html = argv[++i];
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]); return 0;
+        }
+    }
+
+    // In --serve mode (OpenCode / coding agents / Chat UI), enable the Agentic Fast+Smart
+    // profile by default unless --lossless is passed:
+    //   - 16K context (enough for coding-agent system prompts + tool schemas)
+    //   - --spec copy (fast lossless 32..128-token prompt copies for code edits & refactors)
+    //   - --fast-vocab (fast greedy verify over ASCII/code + prompt blocks)
+    //   - MTP-Only Criticality-Gated FSD (1.80 / 1.65, auto-disabled inside <tool_call>!)
+    if (serve_mode) {
+        if (!ctx_explicit) gp.max_ctx = 16384;
+        if (!lossless_flag) {
+            if (!spec_explicit)   spec_mode = 3; // hybrid + verified prompt copy
+            if (!fast_vocab)      fast_vocab = 1;
+            if (!fsd_explicit)  { fsd_gap = 1.80f; fsd_crit = 1.65f; }
+            if (!margin_explicit) mtp_margin = 0.50f;
+            fprintf(stderr, "[server] Agentic Fast+Smart mode enabled (ctx=%d, spec=copy, fast_vocab=1, fsd=%.2f/%.2f, strict inside <tool_call>). Pass --lossless to disable.\n",
+                    gp.max_ctx, fsd_gap, fsd_crit);
         }
     }
 

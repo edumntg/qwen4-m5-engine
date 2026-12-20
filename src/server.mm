@@ -725,6 +725,8 @@ int q4_server_run(q4_engine_t *eng,
                 std::string pending_visible;
                 std::string tool_buf;
                 bool in_tool_call = false;
+                float saved_fsd_gap = q4_engine_get_fsd_gap(eng);
+                int spec_k_draft = (saved_fsd_gap > 0.0f) ? 7 : 5;
                 std::vector<ParsedToolCall> tool_calls;
                 char piece[512];
 
@@ -814,6 +816,7 @@ int q4_server_run(q4_engine_t *eng,
                                 }
                                 pending_visible.erase(0, op + tc_open.size());
                                 in_tool_call = true;
+                                if (saved_fsd_gap > 0.0f) q4_engine_set_fsd_gap(eng, 0.0f); // 100% strict inside <tool_call>
                                 tool_buf.clear();
                                 continue;
                             }
@@ -853,6 +856,7 @@ int q4_server_run(q4_engine_t *eng,
                                 tool_buf += pending_visible.substr(0, cp);
                                 pending_visible.erase(0, cp + tc_close.size());
                                 in_tool_call = false;
+                                if (saved_fsd_gap > 0.0f) q4_engine_set_fsd_gap(eng, saved_fsd_gap);
                                 ParsedToolCall ptc;
                                 if (parse_qwen_tool_call(tool_buf, (int)tool_calls.size(), ptc)) {
                                     int tc_idx = (int)tool_calls.size();
@@ -907,7 +911,7 @@ int q4_server_run(q4_engine_t *eng,
 
                 while (!finished && client_ok && n_gen < gp.max_new_tokens && cur_pos + 1 < max_ctx) {
                     int rem = gp.max_new_tokens - n_gen;
-                    int kd = (5 < rem) ? 5 : rem;
+                    int kd = (spec_k_draft < rem) ? spec_k_draft : rem;
                     int32_t emitted[Q4_SPEC_MAX_B];
                     int n_emit = q4_engine_spec_step_limited(eng, history.data(), cur_pos, &gp, &rng, kd, 2, rem, emitted, &sstats);
                     int prev_pos = cur_pos;
@@ -933,6 +937,9 @@ int q4_server_run(q4_engine_t *eng,
                     q4_engine_forward_token(eng, history[(size_t)cur_pos], p1, p2, cur_pos, 0);
                     cur_pos++;
                 }
+
+                // Always restore FSD gap after request completes (in case generation ended mid-<tool_call>)
+                if (saved_fsd_gap > 0.0f) q4_engine_set_fsd_gap(eng, saved_fsd_gap);
 
                 // Flush remaining UTF-8 / text buffer
                 if (client_ok) {

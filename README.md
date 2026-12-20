@@ -209,11 +209,13 @@ curl -L -o models/qwen4-engram-src.gguf \
 - Automatic KV/GDN prefix reuse across multi-turn tool loops
 
 ```bash
-# 1. Start the bare-metal M5 server with 16K context for coding agents
-./build/qwen4_m5 --serve --port 8080 --ctx 16384
+# 1. Start the bare-metal M5 server (Agentic Fast+Smart mode is ON by default:
+#    16K ctx, --spec copy, --fast-vocab, MTP-only Criticality-Gated FSD 1.80/1.65,
+#    and automatic 100% strict decoding inside <tool_call> blocks!)
+./build/qwen4_m5 --serve --port 8080
 
-# (Optional fast v13 mode with Criticality-Gated FSD)
-./build/qwen4_m5 --serve --port 8080 --ctx 16384 --fast-vocab --fsd-gap 1.80 --fsd-crit 1.65 --draft 7 --mtp-margin 0.50
+# (Optional: pass --lossless for 100% strict greedy everywhere)
+./build/qwen4_m5 --serve --port 8080 --lossless
 
 # 2. Copy the OpenCode config (or install OpenCode: brew install anomalyco/tap/opencode)
 mkdir -p ~/.config/opencode

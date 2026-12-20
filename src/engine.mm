@@ -2242,6 +2242,10 @@ void q4_engine_set_fsd_gap(q4_engine_t *e, float max_logit_gap) {
     e->fsd_gap = (max_logit_gap > 0.0f) ? max_logit_gap : 0.0f;
 }
 
+float q4_engine_get_fsd_gap(const q4_engine_t *e) {
+    return e ? e->fsd_gap : 0.0f;
+}
+
 void q4_engine_set_fsd_crit(q4_engine_t *e, float crit_margin) {
     if (!e) return;
     e->fsd_crit = (crit_margin > 0.0f) ? crit_margin : 0.0f;
