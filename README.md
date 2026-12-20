@@ -14,21 +14,34 @@ No `llama.cpp`, no `MLX`, no `Core ML`, no `PyTorch` at runtime — just bare-me
 | :--- | :--- |
 | **Model** | Qwen4-35B-A3B + 20B Engram + Native `blk.40` MTP (~55B active+table params, ~3B active/tok) |
 | **Reading (Warm Batched Prefill)** | **388.4 tok/s** on 148-tok `--bench` (**463.7 tok/s** on 252-tok prompt) via hybrid `64×64×32`+`32×32×64` NAX, `16×64×64` Q2 MoE, register-pinned GDN |
-| **Writing (`--bench`, Open-Ended Tech)** | **73.57 tok/s** lossless hybrid speculative (**+86.1%** vs `v0` `39.54`, **+37.7%** vs 1-tok `v5` `53.44`; 100% bit-exact greedy parity) |
-| **Writing (Multi-Workload Warm Suite)** | **84.7 tok/s** technical prose · **89.3–93.6 tok/s** C codegen · **101.5 tok/s** code refactoring · **85.6 tok/s** JSON extraction |
-| **Metal GPU Memory Allocated** | **10.72 GB** with `blk.40` MTP (**10.14 GB** core only) — fits inside M5's 11.84 GB working set, zero swap |
+| **Writing (`--bench`, Open-Ended Tech)** | **80.85 tok/s** lossless (`v12`) · **84.54 tok/s** `--fast-vocab` (`v12`) · **96.83 tok/s** Criticality-Gated FSD (`v13`, **2.45×** vs `v0` `39.54`, `4/4` functional PASS, `Exact-Target PPL = 1.48–1.51`) |
+| **Writing (Multi-Workload Warm Suite)** | **94.8–100.0 tok/s** technical prose · **97.9–106.3 tok/s** C codegen · **115.0–129.6 tok/s** code refactoring · **98.2–109.4 tok/s** JSON edit · **119.7–125.9 tok/s** math reasoning |
+| **Metal GPU Memory Allocated** | **10.58 GB** with `blk.40` MTP (**10.14 GB** core only) — fits inside M5's 11.84 GB working set, zero swap |
 | **Host Process RSS** | **0.18 – 0.28 GB** |
 | **20B Engram Table (11.52 GB `IQ4_NL`)** | **0 MB RAM** — streamed directly from NVMe (`F_NOCACHE` + parallel GCD `pread`, overlapped with Layer 0 & MTP drafting) |
 
-### Warm Multi-Workload Writing Breakdown (`--bench-suite`, Exact Lossless Greedy)
+### Warm Multi-Workload Writing & Quality Evaluation (`--eval-quality` & `--bench-suite`)
 
-| Workload | `--no-spec` (1-tok) | `--spec hybrid` (`blk.40` MTP + 16-gram) | Speedup | Avg tok/step |
-| :--- | :---: | :---: | :---: | :---: |
-| **1. Open-Ended Tech (`--bench`, 96 tok)** | 54.47 tok/s | **73.57 tok/s** | **1.35×** | 2.23 |
-| **2. Technical Prose (TCP, 128 tok)** | 56.79 tok/s | **84.66 tok/s** | **1.49×** | 2.65 |
-| **3. C Code Generation (Quicksort, 160 tok)** | 57.04 tok/s | **89.25 – 93.62 tok/s** | **1.56× – 1.64×** | 2.76 – 2.91 |
-| **4. Code Refactoring (Grounded, 160 tok)** | 52.79 tok/s | **101.45 tok/s** | **1.92×** | 4.68 |
-| **5. Verbatim JSON Edit (Grounded, 160 tok)** | 52.65 tok/s | **85.58 tok/s** | **1.63×** | 3.72 |
+All accuracy checks run deterministic greedy decoding (`temp = 0`) and score generated tokens against the **exact full-8-expert, full-248K-vocab target model** (`Exact-Target PPL` & `Top-1%`) plus 4 functional tests (Math `17*24+83=491`, C Quicksort syntax, Code Refactoring `dot_prod`/`norm_vec`/`NULL`, Verbatim JSON Edit):
+
+| Mode | `--bench` (Tech) | Math (`491`) | C Quicksort | Code Refactor | JSON Edit | Functional | Exact-Target PPL (Top-1%) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v0` Baseline (1-tok)** | 39.54 tok/s | — | — | — | — | — | 1.386 (100.0%) |
+| **`v11` Hybrid Spec (Lossless)** | 73.57 tok/s | — | 89.3–93.6 tok/s | 101.45 tok/s | 85.58 tok/s | 4/4 PASS | 1.386 (100.0%) |
+| **`v12` DirectMoE + 2-Pass MTP (Lossless)** | **80.85 tok/s** | — | **97.94 tok/s** | **114.99 tok/s** | **98.16 tok/s** | 4/4 PASS | 1.386 (100.0%) |
+| **`v12` + `--fast-vocab`** | **84.54 tok/s** | — | **104.93 tok/s** | **122.52 tok/s** | **107.27 tok/s** | 4/4 PASS | 1.386 (100.0%) |
+| **`v13` Training-Free FSD (`--fsd-gap 1.50 --draft 7 --fast-vocab`)** | **96.83 tok/s** | **125.86 tok/s** | **106.34 tok/s** | **129.63 tok/s** | **109.41 tok/s** | **4/4 PASS** | **1.507 (86.5%)** |
+| **`v13` MTP-Only Criticality-Gated FSD (`--fsd-gap 1.80 --fsd-crit 1.65`)** | **2.64 tok/step** (+25%) | **4.34 tok/step** | **3.53 tok/step** | **5.30 tok/step** | **4.43 tok/step** | **4/4 PASS** | **1.480 (87.5%)** |
+
+> **Key empirical finding on Qwen4-35B-A3B:** Aggressive verification-time MoE expert pruning (`--moe-budget 16..20`, `--moe-topk 6`, `--moe-topp 0.85`) degraded Exact-Target PPL (`1.386 → 1.97–2.32`) and lowered `blk.40` MTP agreement. Keeping all 8 target experts intact while applying **MTP-only Criticality-Gated Training-Free FSD** (`--fsd-gap 1.80 --fsd-crit 1.65`, keeping N-gram prompt-copy drafts strictly exact top-1 and enforcing strict top-1 whenever target `top1 - top2 >= 1.65`) preserved **4/4 functional PASS** and **`PPL = 1.480` (`87.5%` exact top-1)** while boosting accepted tokens/step by **+13% to +25%**.
+
+```sh
+# Lossless default (100% bit-exact greedy parity)
+./build/qwen4_m5 --bench -t 0
+
+# Fast Criticality-Gated Training-Free FSD (opt-in, preserves 4/4 functional checks & PPL ~1.48)
+./build/qwen4_m5 --fast-vocab --fsd-gap 1.80 --fsd-crit 1.65 --draft 7 --mtp-margin 0.50 --eval-quality
+```
 
 ## Two-pass MTP proposal head
 

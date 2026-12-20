@@ -1249,6 +1249,66 @@ int main() {
             puts("[PASS] Batched argmax and margins (ties, sparse logits, strided rows)");
         }
 
+        // --------------------------------------------------------------------
+        // Test 14: MoE-Spec Verification Expert Budgeting & Top-P/Top-K Renorm
+        // --------------------------------------------------------------------
+        {
+            const uint32_t B = 4, budget = 6, active_k = 6;
+            const float top_p = 0.90f;
+            id<MTLBuffer> bIds  = [dev newBufferWithLength:B*8*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bWts  = [dev newBufferWithLength:B*9*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bCnt  = [dev newBufferWithLength:Q4_NUM_EXPERTS*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bTok  = [dev newBufferWithLength:Q4_NUM_EXPERTS*256*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSlot = [dev newBufferWithLength:Q4_NUM_EXPERTS*256*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bAct  = [dev newBufferWithLength:Q4_NUM_EXPERTS*4 options:MTLResourceStorageModeShared];
+            uint32_t *ids = (uint32_t *)bIds.contents;
+            float    *wts = (float *)bWts.contents;
+            const float base_w[8] = {0.35f, 0.25f, 0.16f, 0.10f, 0.06f, 0.04f, 0.025f, 0.015f};
+            for (uint32_t b = 0; b < B; ++b) {
+                for (uint32_t k = 0; k < 8; ++k) {
+                    ids[b*8 + k] = (k < 4) ? k : (4 + b*4 + (k - 4));
+                    wts[b*9 + k] = base_w[k];
+                }
+                wts[b*9 + 8] = 0.5f;
+            }
+            id<MTLComputePipelineState> pBudget = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_build_buckets_budget"] error:&err];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pBudget];
+            [enc setBuffer:bIds  offset:0 atIndex:0];
+            [enc setBuffer:bWts  offset:0 atIndex:1];
+            [enc setBuffer:bCnt  offset:0 atIndex:2];
+            [enc setBuffer:bTok  offset:0 atIndex:3];
+            [enc setBuffer:bSlot offset:0 atIndex:4];
+            [enc setBuffer:bAct  offset:0 atIndex:5];
+            [enc setBytes:&B        length:4 atIndex:6];
+            [enc setBytes:&active_k length:4 atIndex:7];
+            [enc setBytes:&top_p    length:4 atIndex:8];
+            [enc setBytes:&budget   length:4 atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            if (cb.error) return 1;
+
+            uint32_t n_active = 0;
+            const uint32_t *act = (const uint32_t *)bAct.contents;
+            for (uint32_t i = 0; i < budget; ++i) {
+                if (act[i] < Q4_NUM_EXPERTS) n_active++;
+            }
+            if (n_active == 0 || n_active > budget) {
+                fprintf(stderr, "[FAIL] moe_build_buckets_budget active=%u > budget=%u\n", n_active, budget);
+                return 1;
+            }
+            for (uint32_t b = 0; b < B; ++b) {
+                float wsum = 0.0f;
+                for (uint32_t k = 0; k < 8; ++k) wsum += wts[b*9 + k];
+                if (fabsf(wsum - 1.0f) > 1e-4f) {
+                    fprintf(stderr, "[FAIL] moe_build_buckets_budget row %u renorm sum=%.6f\n", b, wsum);
+                    return 1;
+                }
+            }
+            printf("[PASS] moe_build_buckets_budget (budget=%u -> active=%u, renorm=1.0000)\n", budget, n_active);
+        }
+
         printf("\nALL M5 METAL 4 KERNEL TESTS PASSED!\n");
     }
     return 0;

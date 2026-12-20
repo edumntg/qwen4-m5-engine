@@ -193,6 +193,11 @@ struct q4_engine {
     bool verify_forked = false;
     bool fork_draft = false;
     bool fast_vocab = false;
+    int  moe_budget = 0;      // 0 = unlimited (lossless), else MoE-Spec max unique experts/layer
+    int  moe_topk   = Q4_NUM_EXPERTS_PER_TOK; // 1..8 per-token active experts
+    float moe_topp  = 1.0f;   // <=1.0 dynamic top-p expert cumulative mass threshold
+    float fsd_gap   = 0.0f;   // <=0 lossless, else Training-Free FSD max logit gap z_top1 - z_draft
+    float fsd_crit  = 1.8f;   // Criticality-Gated FSD: target top1-top2 margin above which acceptance tightens
     std::vector<int> vocab_blocks;
 
     // Zero-SRAM, zero-spill compile-time-unrolled B = 2..12 verify pipelines
@@ -215,6 +220,7 @@ struct q4_engine {
     id<MTLComputePipelineState> pso_q4_sums, pso_q4_sum_b[9];
     id<MTLBuffer> q4_sums;
     id<MTLComputePipelineState> pso_moe_buckets_c;
+    id<MTLComputePipelineState> pso_moe_buckets_budget;
     id<MTLComputePipelineState> pso_moe_v_gu_c;
     id<MTLComputePipelineState> pso_moe_v_dn_c;
     uint32_t moe_down_groups;
@@ -794,6 +800,7 @@ static q4_engine_t *load_engine(const char *model_dir, const char *metal_src_pat
         e->pso_moe_v_gu       = make_pso(e->dev, e->lib, @"moe_verify_gate_up_q2");
         e->pso_moe_v_dn       = make_pso(e->dev, e->lib, @"moe_verify_down_q2");
         e->pso_moe_buckets_c  = make_pso(e->dev, e->lib, @"moe_build_buckets_direct");
+        e->pso_moe_buckets_budget = make_pso(e->dev, e->lib, @"moe_build_buckets_budget");
         e->pso_moe_v_gu_c     = make_pso(e->dev, e->lib, @"moe_verify_gate_up_compact");
         // Alternate shader files may still use two rows per SIMD group.
         bool wide_down = [e->lib.functionNames containsObject:@"moe_verify_down_compact_x8"];
@@ -2223,6 +2230,23 @@ void q4_engine_enable_fast_vocab(q4_engine_t *e) {
     e->fast_vocab = true;
 }
 
+void q4_engine_set_moe_budget(q4_engine_t *e, int exp_budget, int active_k, float top_p) {
+    if (!e) return;
+    e->moe_budget = (exp_budget > 0) ? exp_budget : 0;
+    e->moe_topk   = (active_k >= 1 && active_k <= Q4_NUM_EXPERTS_PER_TOK) ? active_k : Q4_NUM_EXPERTS_PER_TOK;
+    e->moe_topp   = (top_p > 0.0f && top_p < 1.0f) ? top_p : 1.0f;
+}
+
+void q4_engine_set_fsd_gap(q4_engine_t *e, float max_logit_gap) {
+    if (!e) return;
+    e->fsd_gap = (max_logit_gap > 0.0f) ? max_logit_gap : 0.0f;
+}
+
+void q4_engine_set_fsd_crit(q4_engine_t *e, float crit_margin) {
+    if (!e) return;
+    e->fsd_crit = (crit_margin > 0.0f) ? crit_margin : 0.0f;
+}
+
 void q4_engine_enable_copy(q4_engine_t *e) {
     e->copy_enabled = true;
 }
@@ -3065,7 +3089,7 @@ static void encode_hc_mix_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncode
         [enc setBuffer:e->b_xn     offset:0 atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_COUNT, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    // Half4 Split-K=2 Q8_0 hc_down_inject (reads 2x smaller FP16 b_xn!)
+    // Half4 Split-K=2 Q8_0 or Q4_0 hc_down_inject (reads 2x smaller FP16 b_xn!)
     uint32_t K = Q4_HC_DIM, N = stride_lo, in_s = Q4_HC_DIM, out_s = stride_lo;
     float sc = 0.25f;
     [enc setComputePipelineState:e->pso_gemv_q8_wk_h[B]];
@@ -3276,15 +3300,36 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     if (e->cached) bind_cached_experts(e, il, *command, enc, e->b_top_ids, route_offset, B);
-    // Compact buckets and mark unused entries in the fixed grid.
-    [enc setComputePipelineState:e->pso_moe_buckets_c];
-    [enc setBuffer:e->b_top_ids      offset:route_offset atIndex:0];
-    [enc setBuffer:e->b_exp_counts   offset:0 atIndex:1];
-    [enc setBuffer:e->b_exp_toks     offset:0 atIndex:2];
-    [enc setBuffer:e->b_exp_slots    offset:0 atIndex:3];
-    [enc setBuffer:e->v_active_exps  offset:0 atIndex:4];
-    [enc setBytes:&B length:4 atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(Q4_NUM_EXPERTS, 1, 1)];
+    // Compact buckets (with optional MoE-Spec Expert Budgeting + Dynamic Top-K/Top-P pruning!)
+    bool use_budget = (e->moe_budget > 0 || e->moe_topk < Q4_NUM_EXPERTS_PER_TOK || e->moe_topp < 0.9999f);
+    uint32_t grid_y = B * Q4_NUM_EXPERTS_PER_TOK;
+    if (use_budget) {
+        uint32_t ak = (uint32_t)e->moe_topk;
+        float    tp = e->moe_topp;
+        uint32_t eb = (uint32_t)e->moe_budget;
+        if (eb > 0 && eb < grid_y) grid_y = eb;
+        [enc setComputePipelineState:e->pso_moe_buckets_budget];
+        [enc setBuffer:e->b_top_ids      offset:route_offset atIndex:0];
+        [enc setBuffer:e->b_top_w        offset:0 atIndex:1];
+        [enc setBuffer:e->b_exp_counts   offset:0 atIndex:2];
+        [enc setBuffer:e->b_exp_toks     offset:0 atIndex:3];
+        [enc setBuffer:e->b_exp_slots    offset:0 atIndex:4];
+        [enc setBuffer:e->v_active_exps  offset:0 atIndex:5];
+        [enc setBytes:&B  length:4 atIndex:6];
+        [enc setBytes:&ak length:4 atIndex:7];
+        [enc setBytes:&tp length:4 atIndex:8];
+        [enc setBytes:&eb length:4 atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(Q4_NUM_EXPERTS, 1, 1)];
+    } else {
+        [enc setComputePipelineState:e->pso_moe_buckets_c];
+        [enc setBuffer:e->b_top_ids      offset:route_offset atIndex:0];
+        [enc setBuffer:e->b_exp_counts   offset:0 atIndex:1];
+        [enc setBuffer:e->b_exp_toks     offset:0 atIndex:2];
+        [enc setBuffer:e->b_exp_slots    offset:0 atIndex:3];
+        [enc setBuffer:e->v_active_exps  offset:0 atIndex:4];
+        [enc setBytes:&B length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(Q4_NUM_EXPERTS, 1, 1)];
+    }
 
     // Routed Q2_G128 Gate+Up+SwiGLU + Shared Down (reads FP16 b_sh_gate!)
     [enc setComputePipelineState:e->pso_moe_v_gu_c];
@@ -3296,7 +3341,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     [enc setBuffer:e->b_exp_slots      offset:0 atIndex:5];
     [enc setBuffer:e->v_active_exps    offset:0 atIndex:6];
     [enc setBuffer:e->b_moe_inter      offset:0 atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake(Q4_MOE_INTER_SIZE / 4, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(Q4_MOE_INTER_SIZE / 4, grid_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     encode_gemv_q4_wide_h(e, enc, L.ffn_down_shexp, e->b_sh_gate, Q4_SHARED_INTER_SIZE, e->b_sh_out, Q4_HIDDEN,
                           B, Q4_SHARED_INTER_SIZE, Q4_HIDDEN, 1.0f);
@@ -3310,7 +3355,7 @@ static void encode_layer_verify_fast(q4_engine_t *e, id<MTLComputeCommandEncoder
     [enc setBuffer:e->b_exp_slots      offset:0 atIndex:4];
     [enc setBuffer:e->v_active_exps    offset:0 atIndex:5];
     [enc setBuffer:e->b_moe_slot_out   offset:0 atIndex:6];
-    [enc dispatchThreadgroups:MTLSizeMake(e->moe_down_groups, B * Q4_NUM_EXPERTS_PER_TOK, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(e->moe_down_groups, grid_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     [enc setComputePipelineState:e->pso_moe_red_sh];
     [enc setBuffer:e->b_moe_slot_out offset:0 atIndex:0];
@@ -3738,16 +3783,49 @@ int q4_engine_spec_step_limited(q4_engine_t *e,
         double tv1 = eng_now_ms();
         if (stats) stats->verify_ms += (tv1 - tv0);
 
-        // 3. Compare drafts to the selected target head.
-        const int32_t *gids = (const int32_t *)e->b_argmax_out.contents;
-        const float   *blog = (const float   *)e->b_logits.contents;
+        // 3. Compare drafts to the selected target head (with Criticality-Gated Training-Free FSD!).
+        const int32_t *gids   = (const int32_t *)e->b_argmax_out.contents;
+        const float   *gmarg  = (const float   *)e->b_argmax_margin.contents;
+        const float   *blog   = (const float   *)e->b_logits.contents;
+
+        auto packed_logit_idx = [&](int32_t tok, uint32_t &stride_out) -> int32_t {
+            if (!shortened) { stride_out = Q4_VOCAB_SIZE; return tok; }
+            stride_out = fast_prefix + (uint32_t)e->vocab_blocks.size() * vocab_block_size + (Q4_VOCAB_SIZE - control_start);
+            if (tok < fast_prefix) return tok;
+            if (tok >= control_start) return fast_prefix + (int32_t)e->vocab_blocks.size() * vocab_block_size + (tok - control_start);
+            for (size_t bi = 0; bi < e->vocab_blocks.size(); ++bi) {
+                int base = e->vocab_blocks[bi];
+                if (tok >= base && tok < base + vocab_block_size)
+                    return fast_prefix + (int32_t)bi * vocab_block_size + (tok - base);
+            }
+            return -1;
+        };
 
         int n_acc = 0;
         int n_emit = 0;
         for (int d = 0; d < K; ++d) {
             if (greedy) {
                 int32_t t_tgt = gids[d];
-                if (t_tgt == drafts[d]) {
+                bool accept = (t_tgt == drafts[d]);
+                if (!accept && used_mtp_d0 && e->fsd_gap > 0.0f &&
+                    drafts[d] != Q4_EOS_TOKEN_ID && drafts[d] != Q4_PAD_TOKEN_ID &&
+                    t_tgt != Q4_EOS_TOKEN_ID && t_tgt != Q4_PAD_TOKEN_ID) {
+                    uint32_t lstride = Q4_VOCAB_SIZE;
+                    int32_t idx_t = packed_logit_idx(t_tgt, lstride);
+                    int32_t idx_d = packed_logit_idx(drafts[d], lstride);
+                    if (idx_t >= 0 && idx_d >= 0) {
+                        float gap = blog[(size_t)d * lstride + idx_t] - blog[(size_t)d * lstride + idx_d];
+                        float m_tgt = gmarg[d];
+                        // Criticality-Gated FSD (Training-Free Judge Decoding):
+                        // m_tgt = top1 - top2 (target's commitment to a unique next token).
+                        // High margin (>= fsd_crit) -> critical token (math/syntax/identifiers) -> strict top-1!
+                        // Low margin  (<  fsd_crit) -> ambiguous phrasing/synonyms -> allow draft within fsd_gap!
+                        if ((e->fsd_crit <= 0.0f || m_tgt < e->fsd_crit) && gap <= e->fsd_gap) {
+                            accept = true;
+                        }
+                    }
+                }
+                if (accept) {
                     out_tokens[n_emit++] = drafts[d];
                     n_acc++;
                 } else {

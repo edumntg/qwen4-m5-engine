@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 
 static void print_routes(const q4_spec_stats_t &s) {
@@ -51,6 +52,12 @@ static void print_usage(const char *prog) {
         "  --mtp-q2     Use Q2_G128 draft head if packed (otherwise Q4_0)\n"
         "  --fork-draft Verify a second final MTP candidate in greedy mode\n"
         "  --fast-vocab Approximate greedy verification with a smaller vocabulary (can change output)\n"
+        "  --moe-budget <E> MoE-Spec max unique experts per layer during verify (0 = unlimited)\n"
+        "  --moe-topk <K>   Max active routed experts per token during verify (1..8, default 8)\n"
+        "  --moe-topp <P>   Dynamic top-p cumulative expert mass threshold (0.5..1.0, default 1.0)\n"
+        "  --fsd-gap <tau>  Training-free Fuzzy Speculative Decoding max logit gap (0 = lossless)\n"
+        "  --fsd-crit <m>   Criticality-gated FSD target margin cutoff (default 1.8)\n"
+        "  --eval-quality   Run quantitative accuracy (baseline PPL + 4 functional checks) & speed suite\n"
         "  --mtp-dense  Disable two-pass Q4 draft vocabulary screening\n"
         "  --mtp-vocab <n> Limit MTP draft rows only (0 for full vocabulary)\n"
         "  --mtp-pos-off <0|1> MTP RoPE position offset (default: 0)\n"
@@ -69,7 +76,7 @@ int main(int argc, char **argv) {
     int raw_mode = 0;
     int no_think = 1;
     int bench_mode = 0, cache_slots = 0;
-    int bench_suite = 0, bench_ids = 0, bench_routes = 0;
+    int bench_suite = 0, bench_ids = 0, bench_routes = 0, eval_quality = 0;
     int profile_mode = 0;
     int profile_spec = 0;
     int serve_mode = 0;
@@ -82,6 +89,11 @@ int main(int argc, char **argv) {
     int mtp_pos_off = 0;
     float mtp_margin = 1.4f;
     int mtp_vocab = -1;
+    int moe_budget = 0;
+    int moe_topk   = 8;
+    float moe_topp = 1.0f;
+    float fsd_gap  = 0.0f;
+    float fsd_crit = 1.8f;
 
     q4_gen_params_t gp = {
         .temperature    = 0.6f,
@@ -117,6 +129,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--bench-routes") == 0) bench_routes = 1;
         else if (strcmp(argv[i], "--bench-ids") == 0) bench_ids = 1;
         else if (strcmp(argv[i], "--bench-suite") == 0) bench_suite = 1;
+        else if (strcmp(argv[i], "--eval-quality") == 0) eval_quality = 1;
         else if (strcmp(argv[i], "--profile") == 0) profile_mode = 1;
         else if (strcmp(argv[i], "--profile-spec") == 0) profile_spec = 1;
         else if (strcmp(argv[i], "--no-spec") == 0) spec_mode = -1;
@@ -131,6 +144,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) max_draft = atoi(argv[++i]);
         else if (strcmp(argv[i], "--fork-draft") == 0) fork_draft = true;
         else if (strcmp(argv[i], "--fast-vocab") == 0) fast_vocab = 1;
+        else if (strcmp(argv[i], "--moe-budget") == 0 && i + 1 < argc) moe_budget = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--moe-topk") == 0 && i + 1 < argc) moe_topk = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--moe-topp") == 0 && i + 1 < argc) moe_topp = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--fsd-gap") == 0 && i + 1 < argc) fsd_gap = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--fsd-crit") == 0 && i + 1 < argc) fsd_crit = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--mtp-dense") == 0) mtp_screen = 0;
         else if (strcmp(argv[i], "--mtp-q2") == 0) mtp_q2_lm = 1;
         else if (strcmp(argv[i], "--mtp-pos-off") == 0 && i + 1 < argc) mtp_pos_off = atoi(argv[++i]);
@@ -165,6 +183,13 @@ int main(int argc, char **argv) {
         q4_engine_enable_fast_vocab(eng);
     }
     if (mtp_vocab >= 0) q4_engine_set_mtp_vocab(eng, (uint32_t)mtp_vocab);
+    if (moe_budget > 0 || moe_topk < 8 || moe_topp < 1.0f) {
+        q4_engine_set_moe_budget(eng, moe_budget, moe_topk, moe_topp);
+    }
+    if (fsd_gap > 0.0f) {
+        q4_engine_set_fsd_gap(eng, fsd_gap);
+        q4_engine_set_fsd_crit(eng, fsd_crit);
+    }
 
     if (spec_mode == 3) {
         q4_engine_enable_copy(eng);
@@ -188,6 +213,216 @@ int main(int argc, char **argv) {
 
     if (profile_mode) {
         q4_engine_profile(eng);
+        q4_engine_destroy(eng);
+        q4_tokenizer_free(&tok);
+        return 0;
+    }
+
+    if (eval_quality) {
+        struct QCase { const char *name; const char *prompt; int n_tok; };
+        const QCase qcases[5] = {
+            { "1. Open-Ended Tech (--bench)",
+              "Write a clear, concise technical explanation of how modern Apple Silicon unified memory, "
+              "hardware matrix neural accelerators, sparse Mixture-of-Experts routing, linear recurrent "
+              "attention layers such as Gated DeltaNet, and NVMe-streamed n-gram embedding tables work "
+              "together to enable large 35-billion-parameter language models to run interactively inside "
+              "a 16 GB laptop without spilling weights into system swap or exceeding the memory bandwidth "
+              "budget of mobile chips. Cover memory bandwidth bottlenecks during autoregressive token "
+              "generation versus compute-bound prompt processing during batched prefill, and explain why "
+              "keeping intermediate activations inside on-chip SRAM avoids redundant global memory traffic.", 96 },
+            { "2. Math Reasoning (17*24+83=491)",
+              "Compute 17 * 24 + 83 step by step, then state the final integer answer clearly.", 240 },
+            { "3. C Code Generation (Quicksort)",
+              "Write a clean C implementation of quicksort with Lomuto partition and a short main function.", 160 },
+            { "4. Code Refactoring (Grounded)",
+              "Refactor this C function to add null-pointer checks and rename variables to snake_case, keeping the exact same algorithm and comments:\n\n"
+              "/* Compute dot product of two float arrays */\n"
+              "float dotProd(const float *arrA, const float *arrB, int numElems) {\n"
+              "    float totalSum = 0.0f;\n"
+              "    for (int idx = 0; idx < numElems; ++idx) {\n"
+              "        totalSum += arrA[idx] * arrB[idx];\n"
+              "    }\n"
+              "    return totalSum;\n"
+              "}\n\n"
+              "/* Normalize vector in place */\n"
+              "void normVec(float *arrA, int numElems) {\n"
+              "    float magSq = dotProd(arrA, arrA, numElems);\n"
+              "    if (magSq <= 0.0f) return;\n"
+              "    float invMag = 1.0f / sqrtf(magSq);\n"
+              "    for (int idx = 0; idx < numElems; ++idx) {\n"
+              "        arrA[idx] *= invMag;\n"
+              "    }\n"
+              "}\n\nOutput only the refactored C code.", 160 },
+            { "5. Verbatim JSON Edit (Grounded)",
+              "Repeat the following JSON configuration verbatim, changing only \"port\": 8080 to \"port\": 9090 and \"debug\": false to \"debug\": true:\n\n"
+              "{\n"
+              "  \"engine\": \"qwen4-m5-bare-metal\",\n"
+              "  \"device\": \"Apple M5 (16 GB Unified Memory)\",\n"
+              "  \"port\": 8080,\n"
+              "  \"debug\": false,\n"
+              "  \"architecture\": {\n"
+              "    \"layers\": 40,\n"
+              "    \"gdn_layers\": 30,\n"
+              "    \"qsa_layers\": 10,\n"
+              "    \"experts_total\": 256,\n"
+              "    \"experts_active\": 8,\n"
+              "    \"engram_nvme_gb\": 11.52,\n"
+              "    \"engram_ram_mb\": 0\n"
+              "  },\n"
+              "  \"speculative\": {\n"
+              "    \"mode\": \"hybrid\",\n"
+              "    \"mtp_layer\": \"blk.40\",\n"
+              "    \"lossless\": true\n"
+              "  }\n"
+              "}\n\nOutput only the JSON.", 210 }
+        };
+
+        int32_t *btoks = (int32_t *)malloc(sizeof(int32_t) * (size_t)gp.max_ctx);
+        int32_t *bench_gen = (int32_t *)malloc(sizeof(int32_t) * 256);
+        int bench_np = 0, bench_ng = 0;
+        q4_engine_warmup_pages(eng);
+        char wfmt[8192];
+        snprintf(wfmt, sizeof(wfmt), "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", qcases[0].prompt);
+        int wnp = q4_tokenizer_encode(&tok, wfmt, btoks, gp.max_ctx - 1);
+        q4_engine_prefill(eng, btoks, wnp, 0, -1, -1);
+        q4_engine_reset(eng);
+
+        gp.temperature = 0.0f;
+        gp.top_k = 1;
+        printf("\n=== QUALITY + SPEED EVAL (spec=%d K=%d margin=%.2f fast_vocab=%d moe_budget=%d topk=%d topp=%.2f fsd_gap=%.2f fsd_crit=%.2f) ===\n",
+               spec_mode, max_draft, mtp_margin, fast_vocab, moe_budget, moe_topk, moe_topp, fsd_gap, fsd_crit);
+
+        int passed_checks = 0;
+        double sum_wtps = 0.0;
+        for (int ci = 0; ci < 5; ++ci) {
+            q4_engine_reset(eng);
+            snprintf(wfmt, sizeof(wfmt), "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", qcases[ci].prompt);
+            int np = q4_tokenizer_encode(&tok, wfmt, btoks, gp.max_ctx - 1);
+            const float *lg = q4_engine_prefill(eng, btoks, np, 0, -1, -1);
+            uint64_t rng = gp.seed;
+            int pos = np, ng = 0;
+            q4_spec_stats_t sstats;
+            memset(&sstats, 0, sizeof(sstats));
+            char out_text[16384];
+            size_t out_len = 0;
+            out_text[0] = '\0';
+            char piece[512];
+
+            double td0 = now_ms();
+            int32_t first_tok = (gp.temperature <= 1e-5f || gp.top_k == 1)
+                ? q4_engine_greedy_token(eng) : q4_sample_token(lg, &gp, &rng);
+            btoks[pos] = first_tok;
+            ng++;
+            if (first_tok != (int32_t)tok.eos_id && first_tok != tok.id_im_end && first_tok != tok.id_endoftext) {
+                int l1 = q4_tokenizer_decode_token(&tok, first_tok, piece, sizeof(piece));
+                if (l1 > 0 && out_len + (size_t)l1 < sizeof(out_text) - 1) { memcpy(out_text + out_len, piece, (size_t)l1); out_len += (size_t)l1; out_text[out_len] = '\0'; }
+                while (ng < qcases[ci].n_tok && pos + 1 < gp.max_ctx) {
+                    if (spec_mode >= 0) {
+                        int rem = qcases[ci].n_tok - ng;
+                        int kd = (max_draft < rem) ? max_draft : rem;
+                        int32_t emitted[Q4_SPEC_MAX_B];
+                        int n_emit = q4_engine_spec_step_limited(eng, btoks, pos, &gp, &rng, kd, spec_mode, rem, emitted, &sstats);
+                        pos += n_emit;
+                        int hit_eos = 0;
+                        for (int j = 0; j < n_emit && ng < qcases[ci].n_tok; ++j) {
+                            int32_t nt = emitted[j];
+                            btoks[pos - n_emit + 1 + j] = nt;
+                            ng++;
+                            if (nt == (int32_t)tok.eos_id || nt == tok.id_im_end || nt == tok.id_endoftext) { hit_eos = 1; break; }
+                            int l2 = q4_tokenizer_decode_token(&tok, nt, piece, sizeof(piece));
+                            if (l2 > 0 && out_len + (size_t)l2 < sizeof(out_text) - 1) { memcpy(out_text + out_len, piece, (size_t)l2); out_len += (size_t)l2; out_text[out_len] = '\0'; }
+                        }
+                        if (hit_eos) break;
+                    } else {
+                        lg = q4_engine_forward_token(eng, btoks[pos], btoks[pos - 1], (pos >= 2) ? btoks[pos - 2] : -1, pos, 1);
+                        pos++;
+                        int32_t nxt = (gp.temperature <= 1e-5f || gp.top_k == 1)
+                            ? q4_engine_greedy_token(eng) : q4_sample_token(lg, &gp, &rng);
+                        btoks[pos] = nxt;
+                        ng++;
+                        if (nxt == (int32_t)tok.eos_id || nxt == tok.id_im_end || nxt == tok.id_endoftext) break;
+                        int l2 = q4_tokenizer_decode_token(&tok, nxt, piece, sizeof(piece));
+                        if (l2 > 0 && out_len + (size_t)l2 < sizeof(out_text) - 1) { memcpy(out_text + out_len, piece, (size_t)l2); out_len += (size_t)l2; out_text[out_len] = '\0'; }
+                    }
+                }
+            }
+            double dc_ms = now_ms() - td0;
+            double wtps = (ng > 1) ? ((double)(ng - 1) / (dc_ms * 1e-3)) : 0.0;
+            sum_wtps += wtps;
+
+            const char *verdict = "INFO";
+            if (ci == 0) {
+                bench_np = np; bench_ng = ng;
+                for (int j = 0; j < ng && j < 256; ++j) bench_gen[j] = btoks[np + j];
+            } else if (ci == 1) {
+                bool ok = strstr(out_text, "491") != NULL;
+                if (ok) passed_checks++;
+                verdict = ok ? "PASS" : "FAIL";
+            } else if (ci == 2) {
+                bool ok = strstr(out_text, "partition") != NULL &&
+                          (strstr(out_text, "quicksort") != NULL || strstr(out_text, "quickSort") != NULL) &&
+                          strstr(out_text, "#include") != NULL;
+                if (ok) passed_checks++;
+                verdict = ok ? "PASS" : "FAIL";
+            } else if (ci == 3) {
+                bool ok = strstr(out_text, "dot_prod") != NULL &&
+                          strstr(out_text, "norm_vec") != NULL &&
+                          strstr(out_text, "NULL") != NULL;
+                if (ok) passed_checks++;
+                verdict = ok ? "PASS" : "FAIL";
+            } else if (ci == 4) {
+                bool ok = strstr(out_text, "\"port\": 9090") != NULL &&
+                          strstr(out_text, "\"debug\": true") != NULL &&
+                          strstr(out_text, "\"engram_nvme_gb\": 11.52") != NULL &&
+                          strstr(out_text, "\"lossless\": true") != NULL;
+                if (ok) passed_checks++;
+                verdict = ok ? "PASS" : "FAIL";
+            }
+
+            printf("  [%4s] %-34s | Write: %6.2f tok/s (%3d tok in %6.1f ms)",
+                   verdict, qcases[ci].name, wtps, ng - 1, dc_ms);
+            if (spec_mode >= 0 && sstats.n_steps > 0) {
+                printf(" | %.2f tok/step (acc=%.0f%% d=%.0f v=%.0f)",
+                       (double)sstats.n_emitted / (double)sstats.n_steps,
+                       sstats.n_proposed > 0 ? 100.0 * sstats.n_accepted / sstats.n_proposed : 0.0,
+                       sstats.draft_ms, sstats.verify_ms);
+            }
+            printf("\n");
+        }
+
+        // Exact full-top-8 baseline NLL/PPL evaluation of the generated --bench text!
+        q4_engine_set_moe_budget(eng, 0, 8, 1.0f);
+        q4_engine_set_fsd_gap(eng, 0.0f);
+        q4_engine_reset(eng);
+        snprintf(wfmt, sizeof(wfmt), "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", qcases[0].prompt);
+        bench_np = q4_tokenizer_encode(&tok, wfmt, btoks, gp.max_ctx - 1);
+        const float *lg = q4_engine_prefill(eng, btoks, bench_np, 0, -1, -1);
+        double nll_sum = 0.0;
+        int exact_top1 = 0, scored = 0;
+        for (int j = 0; j < bench_ng; ++j) {
+            int32_t gt = bench_gen[j];
+            if (gt < 0 || gt >= Q4_VOCAB_SIZE) break;
+            float mx = lg[0]; int32_t argm = 0;
+            for (int v = 1; v < Q4_VOCAB_SIZE; ++v) if (lg[v] > mx) { mx = lg[v]; argm = v; }
+            double lse = 0.0;
+            for (int v = 0; v < Q4_VOCAB_SIZE; ++v) lse += exp((double)(lg[v] - mx));
+            double logp = (double)(lg[gt] - mx) - log(lse);
+            nll_sum -= logp;
+            if (argm == gt) exact_top1++;
+            scored++;
+            if (j + 1 < bench_ng) {
+                btoks[bench_np + j] = gt;
+                int p = bench_np + j;
+                lg = q4_engine_forward_token(eng, gt, btoks[p - 1], (p >= 2) ? btoks[p - 2] : -1, p, 1);
+            }
+        }
+        double avg_nll = scored > 0 ? (nll_sum / (double)scored) : 0.0;
+        printf("  ----------------------------------------------------------------------------\n");
+        printf("  SUMMARY: Functional %d/4 PASS | Exact-Target PPL=%.3f (NLL=%.3f, Top1=%.1f%%) | Avg Write=%.2f tok/s\n",
+               passed_checks, exp(avg_nll), avg_nll, scored > 0 ? 100.0 * exact_top1 / scored : 0.0, sum_wtps / 5.0);
+
+        free(bench_gen);
+        free(btoks);
         q4_engine_destroy(eng);
         q4_tokenizer_free(&tok);
         return 0;
@@ -249,7 +484,7 @@ int main(int argc, char **argv) {
               "    \"mtp_layer\": \"blk.40\",\n"
               "    \"lossless\": true\n"
               "  }\n"
-              "}\n\nOutput only the JSON.", 160 }
+              "}\n\nOutput only the JSON.", 210 }
         };
 
         int32_t *btoks = (int32_t *)malloc(sizeof(int32_t) * (size_t)gp.max_ctx);

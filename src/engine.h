@@ -98,6 +98,11 @@ void q4_engine_set_mtp_vocab(q4_engine_t *eng, uint32_t draft_vocab);
 // Experimental approximation. Enable before prefill, for greedy verification only.
 void q4_engine_enable_fork_draft(q4_engine_t *eng);
 void q4_engine_enable_fast_vocab(q4_engine_t *eng);
+// MoE-Spec verification-time expert budgeting & dynamic top-k/top-p expert pruning
+void q4_engine_set_moe_budget(q4_engine_t *eng, int exp_budget, int active_k, float top_p);
+// Training-free Fuzzy Speculative Decoding (accept draft if target logit gap z_top1 - z_draft <= max_gap)
+void q4_engine_set_fsd_gap(q4_engine_t *eng, float max_logit_gap);
+void q4_engine_set_fsd_crit(q4_engine_t *eng, float crit_margin);
 // Enable long verified prompt copies in hybrid mode before prefill.
 void q4_engine_enable_copy(q4_engine_t *eng);
 

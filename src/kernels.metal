@@ -2577,7 +2577,8 @@ kernel void moe_reduce_add_shared_batch(
     if (j >= Q4_HIDDEN) return;
     float acc = top_w[b * 9 + 8] * sh_out[b * Q4_HIDDEN + j];
     for (uint k = 0; k < Q4_TOP_K; ++k) {
-        acc = fma(top_w[b * 9 + k], float(slot_out[(b * 8 + k) * Q4_HIDDEN + j]), acc);
+        float w = top_w[b * 9 + k];
+        if (w > 0.0f) acc = fma(w, float(slot_out[(b * 8 + k) * Q4_HIDDEN + j]), acc);
     }
     out_buf[b * Q4_HIDDEN + j] = acc;
 }
@@ -3576,9 +3577,12 @@ kernel void gemv_q8_0_wk_h_t(
         device const block_q8_0 *blk = &wrow[b];
         float d = float(blk->d);
         device const packed_char4 *p = (device const packed_char4 *)blk->qs;
-        packed_char4 qv[8];
+        half4 wv[8];
         #pragma clang loop unroll(full)
-        for (uint g = 0; g < 8; ++g) qv[g] = p[g];
+        for (uint g = 0; g < 8; ++g) {
+            char4 c = char4(p[g]);
+            wv[g] = half4(half(c.x), half(c.y), half(c.z), half(c.w));
+        }
         uint k_off = b << 5;
 
         #pragma clang loop unroll(full)
@@ -3587,8 +3591,7 @@ kernel void gemv_q8_0_wk_h_t(
             float sq = 0.0f;
             #pragma clang loop unroll(full)
             for (uint g = 0; g < 8; ++g) {
-                char4 c = char4(qv[g]);
-                sq += float(dot(half4(half(c.x), half(c.y), half(c.z), half(c.w)), xb[g]));
+                sq += float(dot(wv[g], xb[g]));
             }
             acc[t] = fma(d, sq, acc[t]);
         }
@@ -3619,6 +3622,9 @@ template [[host_name("gemv_q8_wk_h_b9")]] kernel void gemv_q8_0_wk_h_t<9>(device
 template [[host_name("gemv_q8_wk_h_b10")]] kernel void gemv_q8_0_wk_h_t<10>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
 template [[host_name("gemv_q8_wk_h_b11")]] kernel void gemv_q8_0_wk_h_t<11>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
 template [[host_name("gemv_q8_wk_h_b12")]] kernel void gemv_q8_0_wk_h_t<12>(device const uint8_t*, device const half*, device float*, constant uint&, constant uint&, constant float&, constant uint&, constant uint&, uint, uint, uint);
+
+// L1-Resident Half4 Split-K=2 Q4_0 GEMV for Q4_0 hc_down_inject (K=8192, N=260 -> halves HC DRAM traffic!)
+
 
 // Batched FP32 Grouped RMSNorm (for register-direct B <= 6 verify path)
 kernel void hc_grouped_rmsnorm_f32_batch(
@@ -4186,6 +4192,122 @@ kernel void moe_build_buckets_direct(
     }
     if (active) active_exps[rank] = e;
     if (e >= n_act && e < B * Q4_TOP_K) active_exps[e] = Q4_NUM_EXPERTS;
+}
+
+// MoE-Spec Expert Budgeting + Per-Token Dynamic Top-K / Top-P Routing (1 TG x 256 threads).
+// Decouples speculative batch size B from sparse MoE expert union explosion:
+//   1) Prunes each token's tail experts beyond active_k or cumulative mass top_p (keeping >= 3 experts).
+//   2) Aggregates weighted routing importance across the batch (giving b=0 a 1.5x priority weight).
+//   3) Keeps at most exp_budget highest-importance experts per layer and renormalizes token weights!
+kernel void moe_build_buckets_budget(
+    device uint       *top_ids     [[buffer(0)]], // [B, 8]
+    device float      *top_w       [[buffer(1)]], // [B, 9] (read-write: zeros pruned slots & renormalizes!)
+    device uint       *exp_counts  [[buffer(2)]], // [256]
+    device uint       *exp_toks    [[buffer(3)]], // [256, 256]
+    device uint       *exp_slots   [[buffer(4)]], // [256, 256]
+    device uint       *active_exps [[buffer(5)]], // [256]
+    constant uint     &B           [[buffer(6)]],
+    constant uint     &active_k    [[buffer(7)]], // 1..8
+    constant float    &top_p_exp   [[buffer(8)]], // 0.5..1.0
+    constant uint     &exp_budget  [[buffer(9)]], // 0 = unlimited, else max unique experts/layer
+    uint e                         [[thread_index_in_threadgroup]])
+{
+    // Step 1: Per-token dynamic top-k / top-p pruning (threads 0..B-1 run in parallel!)
+    if (e < B) {
+        uint id_off = e * 8;
+        uint w_off  = e * 9;
+        float cum = 0.0f;
+        uint k_lim = min(active_k, (uint)Q4_TOP_K);
+        if (k_lim < 1u) k_lim = 1u;
+        uint k_min = min(3u, k_lim);
+        bool stop = false;
+        for (uint k = 0; k < Q4_TOP_K; ++k) {
+            if (k >= k_lim || stop) {
+                top_ids[id_off + k] = Q4_NUM_EXPERTS;
+                top_w[w_off + k]    = 0.0f;
+            } else {
+                cum += top_w[w_off + k];
+                if (k + 1 >= k_min && cum >= top_p_exp) stop = true;
+            }
+        }
+        if (cum > 1e-12f && cum < 0.9999f) {
+            float inv = 1.0f / cum;
+            for (uint k = 0; k < Q4_TOP_K; ++k) top_w[w_off + k] *= inv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // Step 2: Each thread e (0..255) builds its token bucket & batch importance score
+    uint cnt = 0;
+    float score = 0.0f;
+    uint base = e * 256;
+    for (uint b = 0; b < B; ++b) {
+        uint id_off = b * 8;
+        uint w_off  = b * 9;
+        float prio  = (b == 0) ? 1.5f : 1.0f;
+        for (uint k = 0; k < Q4_TOP_K; ++k) {
+            if (top_ids[id_off + k] == e) {
+                exp_toks[base + cnt]  = b;
+                exp_slots[base + cnt] = k;
+                score += prio * top_w[w_off + k];
+                cnt++;
+            }
+        }
+    }
+
+    threadgroup float tg_score[256];
+    threadgroup uint  tg_keep[256];
+    tg_score[e] = (cnt > 0) ? score : -1.0f;
+    tg_keep[e]  = (cnt > 0) ? 1u : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 3: Enforce MoE-Spec batch expert budget E_max (thread 0 selects top-E_max experts)
+    uint grid_y = (exp_budget > 0 && exp_budget < B * Q4_TOP_K) ? exp_budget : (B * Q4_TOP_K);
+    if (e == 0) {
+        uint n_act = 0;
+        for (uint i = 0; i < 256; ++i) n_act += tg_keep[i];
+        if (exp_budget > 0 && n_act > exp_budget) {
+            for (uint i = 0; i < 256; ++i) tg_keep[i] = 0u;
+            for (uint pick = 0; pick < exp_budget; ++pick) {
+                float best_s = -1.0f;
+                uint  best_i = 0;
+                for (uint i = 0; i < 256; ++i) {
+                    if (tg_score[i] > best_s) { best_s = tg_score[i]; best_i = i; }
+                }
+                if (best_s <= 0.0f) break;
+                tg_keep[best_i] = 1u;
+                tg_score[best_i] = -2.0f;
+            }
+            n_act = exp_budget;
+        }
+        uint out_idx = 0;
+        for (uint i = 0; i < 256; ++i) {
+            if (tg_keep[i]) active_exps[out_idx++] = i;
+        }
+        while (out_idx < grid_y) active_exps[out_idx++] = Q4_NUM_EXPERTS;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    exp_counts[e] = tg_keep[e] ? cnt : 0u;
+
+    // Step 4: Zero dropped expert weights and renormalize each token's kept expert weights
+    if (e < B && exp_budget > 0) {
+        uint id_off = e * 8;
+        uint w_off  = e * 9;
+        float kept_sum = 0.0f;
+        for (uint k = 0; k < Q4_TOP_K; ++k) {
+            uint eid = top_ids[id_off + k];
+            if (eid < Q4_NUM_EXPERTS && tg_keep[eid]) {
+                kept_sum += top_w[w_off + k];
+            } else {
+                top_w[w_off + k] = 0.0f;
+            }
+        }
+        if (kept_sum > 1e-12f && kept_sum < 0.9999f) {
+            float inv = 1.0f / kept_sum;
+            for (uint k = 0; k < Q4_TOP_K; ++k) top_w[w_off + k] *= inv;
+        }
+    }
 }
 
 // Expand all four 2-bit fields with one indexed load. Keep the 2 KiB

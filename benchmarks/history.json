@@ -106,5 +106,23 @@
     "prefill_tps": 384.6,
     "gpu_gb": 10.72,
     "engram_ms_per_tok": 0.25
+  },
+  {
+    "iter": 12,
+    "label": "v12 DirectMoE+Scr",
+    "short_desc": "Two-pass MTP screening, folded GDN replay, direct compact MoE",
+    "decode_tps": 84.54,
+    "prefill_tps": 384.6,
+    "gpu_gb": 10.58,
+    "engram_ms_per_tok": 0.25
+  },
+  {
+    "iter": 13,
+    "label": "v13 CritFSD",
+    "short_desc": "Training-free criticality-gated FSD on MTP drafts with quality eval",
+    "decode_tps": 96.83,
+    "prefill_tps": 384.6,
+    "gpu_gb": 10.58,
+    "engram_ms_per_tok": 0.25
   }
 ]
