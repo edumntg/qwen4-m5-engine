@@ -12,6 +12,7 @@
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/sysctl.h>
 
 static void print_routes(const q4_spec_stats_t &s) {
     if (!s.unique_experts) return;
@@ -63,7 +64,8 @@ static void print_usage(const char *prog) {
         "  --mtp-vocab <n> Limit MTP draft rows only (0 for full vocabulary)\n"
         "  --mtp-pos-off <0|1> MTP RoPE position offset (default: 0)\n"
         "  --mtp-margin <f>    Adaptive MTP confidence early-stop margin (default: 1.4, 0 = off)\n"
-        "  --serve      Launch lightweight local Chat UI + OpenAI API (Agentic Fast+Smart default)\n"
+        "  --serve      Launch local Chat UI + OpenAI API (16GB-safe Fast+Smart default)\n"
+        "  --resident   Force all 256 experts resident in GPU RAM in --serve (needs 24GB+ or closed apps)\n"
         "  --lossless   Disable Fast+Smart defaults in --serve (strict 100%% lossless greedy)\n"
         "  --port <n>   HTTP port for --serve (default: 8080)\n"
         "  --web <path> Path to web UI HTML file (default: web/index.html)\n",
@@ -84,6 +86,8 @@ int main(int argc, char **argv) {
     int profile_spec = 0;
     int serve_mode = 0;
     int serve_port = 8080;
+    int resident_flag = 0;
+    int cache_explicit = 0;
     int lossless_flag = 0;
     int ctx_explicit = 0;
     int spec_explicit = 0;
@@ -133,6 +137,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             cache_slots = (int)slots;
+            cache_explicit = 1;
         }
         else if (strcmp(argv[i], "--bench-routes") == 0) bench_routes = 1;
         else if (strcmp(argv[i], "--bench-ids") == 0) bench_ids = 1;
@@ -164,6 +169,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--mtp-margin") == 0 && i + 1 < argc) { mtp_margin = (float)atof(argv[++i]); margin_explicit = 1; }
         else if (strcmp(argv[i], "--mtp-vocab") == 0 && i + 1 < argc) mtp_vocab = atoi(argv[++i]);
         else if (strcmp(argv[i], "--serve") == 0) serve_mode = 1;
+        else if (strcmp(argv[i], "--resident") == 0) resident_flag = 1;
         else if (strcmp(argv[i], "--lossless") == 0) lossless_flag = 1;
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) serve_port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--web") == 0 && i + 1 < argc) web_html = argv[++i];
@@ -172,25 +178,34 @@ int main(int argc, char **argv) {
         }
     }
 
-    // In --serve mode (OpenCode / coding agents / Chat UI), enable the Agentic Fast+Smart
-    // profile by default unless --lossless is passed:
-    //   - 16K context (enough for coding-agent system prompts + tool schemas)
-    //   - --spec copy (fast lossless 32..128-token prompt copies for code edits & refactors)
-    //   - --fast-vocab (fast greedy verify over ASCII/code + prompt blocks)
-    //   - MTP-Only Criticality-Gated FSD (1.80 / 1.65, auto-disabled inside <tool_call>!)
+    // In --serve mode (OpenCode / coding agents / Chat UI), protect 16 GB Macs from
+    // Metal GPU memory pressure / WindowServer freezes while keeping Fast+Smart speed:
+    //   - On <= 20 GB RAM Macs: auto-enable --expert-cache 128 (~6.4 GB GPU instead of 10.9 GB!)
+    //     so macOS + OpenCode Desktop + Chrome + Docker have ~9.5 GB headroom.
+    //   - Default ctx=8192 (pass --ctx 16384 or --resident if you have 24+ GB RAM).
+    //   - MTP-Only Criticality-Gated FSD (1.80 / 1.65, auto-disabled inside <tool_call>!).
     if (serve_mode) {
         if (!model_explicit && access("models_uncensored/qwen4_core.m5bin", R_OK) == 0) {
             model_dir = "models_uncensored";
             fprintf(stderr, "[server] Auto-selected default uncensored model directory: %s\n", model_dir);
         }
-        if (!ctx_explicit) gp.max_ctx = 16384;
+        uint64_t mem_bytes = 0;
+        size_t mem_len = sizeof(mem_bytes);
+        sysctlbyname("hw.memsize", &mem_bytes, &mem_len, NULL, 0);
+        double ram_gb = (double)mem_bytes / (1024.0 * 1024.0 * 1024.0);
+        if (!cache_explicit && !resident_flag && ram_gb > 0.0 && ram_gb <= 20.5) {
+            cache_slots = 128; // ~6.4 GB Metal GPU (leaves ~9.5 GB free on 16 GB MacBook Air!)
+            fprintf(stderr, "[server] 16GB RAM guard: auto-enabled --expert-cache %d (~6.4 GB GPU). Pass --resident to override.\n",
+                    cache_slots);
+        }
+        if (!ctx_explicit) gp.max_ctx = (ram_gb > 0.0 && ram_gb <= 20.5) ? 8192 : 16384;
         if (!lossless_flag) {
-            if (!spec_explicit)   spec_mode = 3; // hybrid + verified prompt copy
+            if (!spec_explicit)   spec_mode = 2; // hybrid (avoids +320 MB copy arena on 16 GB Macs)
             if (!fast_vocab)      fast_vocab = 1;
             if (!fsd_explicit)  { fsd_gap = 1.80f; fsd_crit = 1.65f; }
             if (!margin_explicit) mtp_margin = 0.50f;
-            fprintf(stderr, "[server] Agentic Fast+Smart mode enabled (ctx=%d, spec=copy, fast_vocab=1, fsd=%.2f/%.2f, strict inside <tool_call>). Pass --lossless to disable.\n",
-                    gp.max_ctx, fsd_gap, fsd_crit);
+            fprintf(stderr, "[server] Agentic Fast+Smart mode enabled (ctx=%d, expert_cache=%d, fast_vocab=1, fsd=%.2f/%.2f, strict inside <tool_call>). Pass --lossless to disable.\n",
+                    gp.max_ctx, cache_slots, fsd_gap, fsd_crit);
         }
     }
 
