@@ -198,7 +198,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[server] 16GB RAM guard: auto-enabled --expert-cache %d (~6.4 GB GPU). Pass --resident to override.\n",
                     cache_slots);
         }
-        if (!ctx_explicit) gp.max_ctx = (ram_gb > 0.0 && ram_gb <= 20.5) ? 8192 : 16384;
+        if (!ctx_explicit) gp.max_ctx = 32768; // Only +495 MB KV cache (30 GDN layers are O(1)!), plenty for OpenCode Desktop
         if (!lossless_flag) {
             if (!spec_explicit)   spec_mode = 2; // hybrid (avoids +320 MB copy arena on 16 GB Macs)
             if (!fast_vocab)      fast_vocab = 1;
