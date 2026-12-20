@@ -430,16 +430,16 @@ static std::string build_qwen_chatml_from_openai(NSDictionary *req, bool &think_
             out += "You are a helpful coding assistant.";
         }
         if (has_tools) {
-            out += "\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n";
+            out += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                   "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
             for (id t in tools) {
                 if ([t isKindOfClass:[NSDictionary class]]) {
                     out += json_serialize_obj(t);
                     out += "\n";
                 }
             }
-            out += "</tools>\n\nWhen calling a function from <tools> above, reply using this exact XML format "
-                   "(using the exact function name and parameter names from <tools>) with no extra text after </tool_call>:\n\n"
-                   "<tool_call>\n<function=TOOL_NAME>\n<parameter=PARAM_NAME>\nVALUE\n</parameter>\n</function>\n</tool_call>";
+            out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+                   "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
         }
         out += "<|im_end|>\n";
     }
@@ -457,10 +457,10 @@ static std::string build_qwen_chatml_from_openai(NSDictionary *req, bool &think_
             } else if (role == "user") {
                 out += "<|im_start|>user\n" + content + "<|im_end|>\n";
             } else if (role == "tool") {
-                out += "<|im_start|>user\n<tool_response>\n" + content + "\n</tool_response><|im_end|>\n";
+                out += "<|im_start|>tool\n" + content + "\n<|im_end|>\n";
             } else if (role == "assistant") {
-                out += "<|im_start|>assistant\n";
-                if (!think_enabled) out += "<think>\n\n</think>\n\n";
+                out += "<|im_start|>assistant\n<think>";
+                if (!think_enabled) out += "</think>";
                 if (!content.empty()) out += content;
                 NSArray *tcs = m[@"tool_calls"];
                 if ([tcs isKindOfClass:[NSArray class]] && tcs.count > 0) {
@@ -493,9 +493,9 @@ static std::string build_qwen_chatml_from_openai(NSDictionary *req, bool &think_
         }
     }
 
-    out += "<|im_start|>assistant\n";
+    out += "<|im_start|>assistant\n<think>";
     if (!think_enabled) {
-        out += "<think>\n\n</think>\n\n";
+        out += "</think>";
     }
     return out;
 }
@@ -1008,6 +1008,19 @@ int q4_server_run(q4_engine_t *eng,
                 auto emit_visible_text = [&](const std::string &txt) -> bool {
                     if (txt.empty()) return true;
                     text_accum += txt;
+                    // Anti-repetition loop guard: if the last 40..120 chars repeat 3x in a row, stop cleanly!
+                    if (text_accum.size() >= 120) {
+                        for (size_t pat = 24; pat <= 96; pat += 8) {
+                            if (text_accum.size() >= pat * 3) {
+                                size_t n = text_accum.size();
+                                if (text_accum.compare(n - pat, pat, text_accum, n - 2 * pat, pat) == 0 &&
+                                    text_accum.compare(n - pat, pat, text_accum, n - 3 * pat, pat) == 0) {
+                                    finished = true;
+                                    return false;
+                                }
+                            }
+                        }
+                    }
                     if (!stream) return true;
                     std::string dj = "{\"content\":\"";
                     json_append_escaped(dj, txt.data(), txt.size());

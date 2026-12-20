@@ -322,7 +322,8 @@ static int bpe_encode_plain(const q4_tokenizer_t *tok, const char *s, size_t len
 int q4_tokenizer_encode(const q4_tokenizer_t *tok, const char *text,
                         int32_t *out_ids, int max_tokens) {
     static const char *SPECIALS[] = {
-        "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>"
+        "<|im_start|>", "<|im_end|>", "<|endoftext|>",
+        "<think>", "</think>", "<tool_call>", "</tool_call>"
     };
     const int n_spec = (int)(sizeof(SPECIALS) / sizeof(SPECIALS[0]));
 
