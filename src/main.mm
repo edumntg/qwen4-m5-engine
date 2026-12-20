@@ -194,8 +194,8 @@ int main(int argc, char **argv) {
         sysctlbyname("hw.memsize", &mem_bytes, &mem_len, NULL, 0);
         double ram_gb = (double)mem_bytes / (1024.0 * 1024.0 * 1024.0);
         if (!cache_explicit && !resident_flag && ram_gb > 0.0 && ram_gb <= 20.5) {
-            cache_slots = 128; // ~6.4 GB Metal GPU (leaves ~9.5 GB free on 16 GB MacBook Air!)
-            fprintf(stderr, "[server] 16GB RAM guard: auto-enabled --expert-cache %d (~6.4 GB GPU). Pass --resident to override.\n",
+            cache_slots = 160; // ~7.8 GB Metal GPU (fast prefill/decode + leaves ~8.2 GB free on 16 GB M5 Air!)
+            fprintf(stderr, "[server] 16GB RAM guard: auto-enabled --expert-cache %d (~7.8 GB GPU). Pass --resident to override.\n",
                     cache_slots);
         }
         if (!ctx_explicit) gp.max_ctx = 32768; // Only +495 MB KV cache (30 GDN layers are O(1)!), plenty for OpenCode Desktop

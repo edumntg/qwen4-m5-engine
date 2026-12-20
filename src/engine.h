@@ -43,6 +43,12 @@ void         q4_engine_destroy(q4_engine_t *eng);
 // Reset recurrent DeltaNet states, PLE conv history, and QSA KV cache for a fresh conversation.
 void q4_engine_reset(q4_engine_t *eng);
 
+// Exact KV + GDN + PLE + MTP state snapshot/restore for instant OpenCode prefix & system-prompt caching.
+typedef struct q4_state_snapshot q4_state_snapshot_t;
+q4_state_snapshot_t *q4_engine_save_state(q4_engine_t *eng, int n_tokens);
+int                  q4_engine_load_state(q4_engine_t *eng, const q4_state_snapshot_t *snap);
+void                 q4_engine_free_state(q4_state_snapshot_t *snap);
+
 // Run forward pass for a single token at sequence position `pos`.
 // prev1 and prev2 are the previous 2 token IDs (or -1 if before sequence start).
 // If `compute_logits` is non-zero, computes the full 248,320-vocab logits vector and returns

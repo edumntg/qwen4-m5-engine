@@ -460,6 +460,7 @@ static std::string build_qwen_chatml_from_openai(NSDictionary *req, bool &think_
                 out += "<|im_start|>user\n<tool_response>\n" + content + "\n</tool_response><|im_end|>\n";
             } else if (role == "assistant") {
                 out += "<|im_start|>assistant\n";
+                if (!think_enabled) out += "<think>\n\n</think>\n\n";
                 if (!content.empty()) out += content;
                 NSArray *tcs = m[@"tool_calls"];
                 if ([tcs isKindOfClass:[NSArray class]] && tcs.count > 0) {
@@ -576,6 +577,8 @@ int q4_server_run(q4_engine_t *eng,
     uint64_t rng = 42;
 
     std::vector<int32_t> turn_toks((size_t)max_ctx, 0);
+    q4_state_snapshot_t *sys_snap = nullptr;
+    std::vector<int32_t> sys_toks;
     ServerMetrics metrics;
     char ts_buf[16];
 
@@ -807,18 +810,77 @@ int q4_server_run(q4_engine_t *eng,
                     if (max_new < 1) max_new = 1;
                 }
 
-                // Prefix-preserving KV/GDN cache reuse: if the entire cached history[0..cur_pos-1]
-                // matches turn_toks[0..cur_pos-1] and we have at least 1 new token to prefill, reuse it!
+                // 2-Level KV/GDN Prefix Cache for OpenCode:
+                //   1. Exact active session prefix hit (history[0..cur_pos-1] == turn_toks[0..cur_pos-1])
+                //   2. Ephemeral short-request guard (e.g. OpenCode auto-title tools=0 request):
+                //      snapshot main session before running, restore right after so 9K-tok cache survives!
+                //   3. System-prompt + tools prefix snapshot (sys_snap): even a brand-new OpenCode chat
+                //      reuses the ~8,900-token system+tools prefill in ~15 ms!
                 bool prefix_hit = (cur_pos > 0 && cur_pos < n_prompt);
                 if (prefix_hit) {
                     for (int i = 0; i < cur_pos; ++i) {
                         if (history[(size_t)i] != turn_toks[(size_t)i]) { prefix_hit = false; break; }
                     }
                 }
+
+                bool sys_hit = false;
+                bool ephemeral_guard = false;
+                q4_state_snapshot_t *saved_main_snap = nullptr;
+                std::vector<int32_t> saved_main_hist;
+                int saved_main_pos = 0;
+                bool saved_main_im_end = true;
+
                 if (!prefix_hit) {
-                    q4_engine_reset(eng);
-                    cur_pos = 0;
-                    last_turn_ended_with_im_end = true;
+                    // Protect a large active session from short background requests (e.g. title generation)
+                    if (cur_pos >= 512 && n_prompt < cur_pos / 2) {
+                        saved_main_snap = q4_engine_save_state(eng, cur_pos);
+                        if (saved_main_snap) {
+                            ephemeral_guard = true;
+                            saved_main_pos = cur_pos;
+                            saved_main_im_end = last_turn_ended_with_im_end;
+                            saved_main_hist.assign(history.begin(), history.begin() + cur_pos);
+                        }
+                    }
+
+                    // Check if a brand-new chat matches our cached system+tools prefix snapshot
+                    if (!ephemeral_guard && sys_snap && !sys_toks.empty() && (int)sys_toks.size() < n_prompt) {
+                        bool match = true;
+                        for (size_t i = 0; i < sys_toks.size(); ++i) {
+                            if (sys_toks[i] != turn_toks[i]) { match = false; break; }
+                        }
+                        if (match && q4_engine_load_state(eng, sys_snap) == 0) {
+                            sys_hit = true;
+                            for (size_t i = 0; i < sys_toks.size(); ++i) history[i] = sys_toks[i];
+                            cur_pos = (int)sys_toks.size();
+                            last_turn_ended_with_im_end = true;
+                        }
+                    }
+
+                    if (!sys_hit) {
+                        q4_engine_reset(eng);
+                        cur_pos = 0;
+                        last_turn_ended_with_im_end = true;
+                    }
+                }
+
+                // If this is a fresh large prompt with a <|im_start|>system...<|im_end|>\n block,
+                // prefill the system+tools block first and cache its snapshot for future new chats!
+                int sys_cache_len = 0;
+                if (!prefix_hit && !sys_hit && !ephemeral_guard && n_prompt >= 1024 &&
+                    full_prompt.compare(0, 18, "<|im_start|>system") == 0) {
+                    size_t sys_end = full_prompt.find("<|im_end|>\n");
+                    if (sys_end != std::string::npos) {
+                        std::string sys_str = full_prompt.substr(0, sys_end + 11);
+                        std::vector<int32_t> tmp_sys((size_t)n_prompt, 0);
+                        int ns = q4_tokenizer_encode(tok, sys_str.c_str(), tmp_sys.data(), n_prompt - 1);
+                        if (ns >= 512 && ns < n_prompt) {
+                            bool exact = true;
+                            for (int i = 0; i < ns; ++i) {
+                                if (tmp_sys[(size_t)i] != turn_toks[(size_t)i]) { exact = false; break; }
+                            }
+                            if (exact) sys_cache_len = ns;
+                        }
+                    }
                 }
 
                 int delta_start = cur_pos;
@@ -854,18 +916,38 @@ int q4_server_run(q4_engine_t *eng,
                 }
 
                 double t_pf0 = srv_now_ms();
-                const float *logits = q4_engine_prefill(eng, turn_toks.data() + delta_start, n_delta, cur_pos, prev1, prev2);
+                const float *logits = nullptr;
+                if (sys_cache_len > 0) {
+                    q4_engine_prefill(eng, turn_toks.data(), sys_cache_len, 0, -1, -1);
+                    for (int i = 0; i < sys_cache_len; ++i) history[(size_t)i] = turn_toks[(size_t)i];
+                    cur_pos = sys_cache_len;
+                    if (sys_snap) q4_engine_free_state(sys_snap);
+                    sys_snap = q4_engine_save_state(eng, sys_cache_len);
+                    sys_toks.assign(turn_toks.begin(), turn_toks.begin() + sys_cache_len);
+                    srv_timestamp(ts_buf, sizeof(ts_buf));
+                    printf("[%s] [req #%llu] cached system+tools prefix snapshot (%d tok)\n",
+                           ts_buf, (unsigned long long)req_id, sys_cache_len);
+                    fflush(stdout);
+                    int rem_pf = n_prompt - sys_cache_len;
+                    int32_t sp1 = history[(size_t)(sys_cache_len - 1)];
+                    int32_t sp2 = history[(size_t)(sys_cache_len - 2)];
+                    logits = q4_engine_prefill(eng, turn_toks.data() + sys_cache_len, rem_pf, sys_cache_len, sp1, sp2);
+                    for (int i = 0; i < rem_pf; ++i) history[(size_t)(sys_cache_len + i)] = turn_toks[(size_t)(sys_cache_len + i)];
+                    cur_pos = n_prompt;
+                } else {
+                    logits = q4_engine_prefill(eng, turn_toks.data() + delta_start, n_delta, cur_pos, prev1, prev2);
+                    for (int i = 0; i < n_delta; ++i) history[(size_t)(cur_pos + i)] = turn_toks[(size_t)(delta_start + i)];
+                    cur_pos += n_delta;
+                }
                 double pf_ms = srv_now_ms() - t_pf0;
                 double pf_tps = (pf_ms > 0.01) ? ((double)n_delta / (pf_ms * 1e-3)) : 0.0;
-                if (prefix_hit) metrics.prefix_cache_hits_total++;
+                if (prefix_hit || sys_hit) metrics.prefix_cache_hits_total++;
+                const char *pf_tag = prefix_hit ? "cache-hit" : (sys_hit ? "sys-cache-hit" : (ephemeral_guard ? "ephemeral" : "fresh"));
                 srv_timestamp(ts_buf, sizeof(ts_buf));
                 printf("[%s] [req #%llu] prefill %s %d/%d tok in %.1f ms (%.1f tok/s) -> serving...\n",
-                       ts_buf, (unsigned long long)req_id, prefix_hit ? "cache-hit" : "fresh",
+                       ts_buf, (unsigned long long)req_id, pf_tag,
                        n_delta, n_prompt, pf_ms, pf_tps);
                 fflush(stdout);
-
-                for (int i = 0; i < n_delta; ++i) history[(size_t)(cur_pos + i)] = turn_toks[(size_t)(delta_start + i)];
-                cur_pos += n_delta;
 
                 double t_dec0 = srv_now_ms();
                 int n_gen = 0;
@@ -1097,6 +1179,20 @@ int q4_server_run(q4_engine_t *eng,
                     int32_t p2 = (cur_pos >= 2) ? history[(size_t)(cur_pos - 2)] : -1;
                     q4_engine_forward_token(eng, history[(size_t)cur_pos], p1, p2, cur_pos, 0);
                     cur_pos++;
+                }
+
+                // If this was an ephemeral background request (e.g. OpenCode auto-title), restore main session!
+                if (ephemeral_guard && saved_main_snap) {
+                    q4_engine_load_state(eng, saved_main_snap);
+                    q4_engine_free_state(saved_main_snap);
+                    saved_main_snap = nullptr;
+                    for (int i = 0; i < saved_main_pos; ++i) history[(size_t)i] = saved_main_hist[(size_t)i];
+                    cur_pos = saved_main_pos;
+                    last_turn_ended_with_im_end = saved_main_im_end;
+                    srv_timestamp(ts_buf, sizeof(ts_buf));
+                    printf("[%s] [req #%llu] restored main session KV/GDN cache (%d tok preserved!)\n",
+                           ts_buf, (unsigned long long)req_id, cur_pos);
+                    fflush(stdout);
                 }
 
                 // Always restore FSD gap after request completes (in case generation ended mid-<tool_call>)

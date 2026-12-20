@@ -1202,6 +1202,124 @@ void q4_engine_reset(q4_engine_t *e) {
     }
 }
 
+struct q4_state_snapshot {
+    int n_tokens;
+    int pending_conv;
+    int pending_delta;
+    std::vector<int> vocab_blocks;
+    std::vector<uint8_t> ple_conv_st;
+    std::vector<std::vector<uint8_t>> gdn_conv;
+    std::vector<std::vector<uint8_t>> gdn_ssm;
+    std::vector<std::vector<uint8_t>> qsa_k;
+    std::vector<std::vector<uint8_t>> qsa_v;
+    std::vector<std::vector<uint8_t>> qsa_idx_raw;
+    std::vector<std::vector<uint8_t>> qsa_idx_pool;
+    int has_mtp;
+    std::vector<uint8_t> mtp_k;
+    std::vector<uint8_t> mtp_v;
+    std::vector<uint8_t> mtp_h_last;
+    int mtp_pend_cnt;
+    uint32_t mtp_pend_start;
+    std::vector<uint8_t> mtp_pend_emb;
+    std::vector<uint8_t> mtp_pend_h;
+};
+
+q4_state_snapshot_t *q4_engine_save_state(q4_engine_t *e, int n_tokens) {
+    if (!e || n_tokens < 0 || n_tokens > e->max_ctx) return nullptr;
+    auto *s = new q4_state_snapshot_t();
+    s->n_tokens      = n_tokens;
+    s->pending_conv  = e->pending_conv;
+    s->pending_delta = e->pending_delta;
+    s->vocab_blocks  = e->vocab_blocks;
+
+    auto copy_buf = [](id<MTLBuffer> b, size_t nbytes, std::vector<uint8_t> &dst) {
+        if (!b || nbytes == 0) return;
+        if (nbytes > b.length) nbytes = b.length;
+        dst.resize(nbytes);
+        memcpy(dst.data(), b.contents, nbytes);
+    };
+
+    copy_buf(e->buf_ple_conv_st, e->buf_ple_conv_st.length, s->ple_conv_st);
+    s->gdn_conv.resize(Q4_NUM_LAYERS);
+    s->gdn_ssm.resize(Q4_NUM_LAYERS);
+    s->qsa_k.resize(Q4_NUM_LAYERS);
+    s->qsa_v.resize(Q4_NUM_LAYERS);
+    s->qsa_idx_raw.resize(Q4_NUM_LAYERS);
+    s->qsa_idx_pool.resize(Q4_NUM_LAYERS);
+
+    size_t kv_bytes   = (size_t)n_tokens * Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM * 2;
+    size_t idx_bytes  = (size_t)n_tokens * Q4_QSA_IDX_HEAD_DIM * 2;
+    size_t pool_bytes = (size_t)((n_tokens + 3) / 4 + 1) * Q4_QSA_IDX_HEAD_DIM * 2;
+
+    for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
+        if (q4_is_gdn_layer(il)) {
+            copy_buf(e->gdn_conv_states[il], e->gdn_conv_states[il].length, s->gdn_conv[il]);
+            copy_buf(e->gdn_ssm_states[il],  e->gdn_ssm_states[il].length,  s->gdn_ssm[il]);
+        } else {
+            copy_buf(e->qsa_k_cache[il],    kv_bytes,   s->qsa_k[il]);
+            copy_buf(e->qsa_v_cache[il],    kv_bytes,   s->qsa_v[il]);
+            copy_buf(e->qsa_idx_k_raw[il],  idx_bytes,  s->qsa_idx_raw[il]);
+            copy_buf(e->qsa_idx_k_pool[il], pool_bytes, s->qsa_idx_pool[il]);
+        }
+    }
+
+    s->has_mtp        = e->has_mtp;
+    s->mtp_pend_cnt   = e->mtp_pend_cnt;
+    s->mtp_pend_start = e->mtp_pend_start;
+    if (e->has_mtp) {
+        copy_buf(e->mtp_k_cache,    kv_bytes, s->mtp_k);
+        copy_buf(e->mtp_v_cache,    kv_bytes, s->mtp_v);
+        copy_buf(e->buf_mtp_h_last, e->buf_mtp_h_last.length, s->mtp_h_last);
+        if (e->mtp_pend_cnt > 0) {
+            copy_buf(e->buf_mtp_emb_batch, (size_t)e->mtp_pend_cnt * Q4_HIDDEN * 4, s->mtp_pend_emb);
+            copy_buf(e->buf_mtp_h_batch,   (size_t)e->mtp_pend_cnt * Q4_HC_DIM * 4, s->mtp_pend_h);
+        }
+    }
+    return s;
+}
+
+int q4_engine_load_state(q4_engine_t *e, const q4_state_snapshot_t *s) {
+    if (!e || !s || s->n_tokens < 0 || s->n_tokens > e->max_ctx) return -1;
+    e->pending_conv  = s->pending_conv;
+    e->pending_delta = s->pending_delta;
+    e->vocab_blocks  = s->vocab_blocks;
+    e->copy_inputs.clear();
+    e->copy_end = 0;
+
+    auto restore_buf = [](id<MTLBuffer> b, const std::vector<uint8_t> &src) {
+        if (!b || src.empty()) return;
+        size_t n = (src.size() <= b.length) ? src.size() : b.length;
+        memcpy(b.contents, src.data(), n);
+    };
+
+    restore_buf(e->buf_ple_conv_st, s->ple_conv_st);
+    for (int il = 0; il < Q4_NUM_LAYERS; ++il) {
+        if (q4_is_gdn_layer(il)) {
+            restore_buf(e->gdn_conv_states[il], s->gdn_conv[il]);
+            restore_buf(e->gdn_ssm_states[il],  s->gdn_ssm[il]);
+        } else {
+            restore_buf(e->qsa_k_cache[il],    s->qsa_k[il]);
+            restore_buf(e->qsa_v_cache[il],    s->qsa_v[il]);
+            restore_buf(e->qsa_idx_k_raw[il],  s->qsa_idx_raw[il]);
+            restore_buf(e->qsa_idx_k_pool[il], s->qsa_idx_pool[il]);
+        }
+    }
+    e->mtp_pend_cnt   = s->mtp_pend_cnt;
+    e->mtp_pend_start = s->mtp_pend_start;
+    if (e->has_mtp && s->has_mtp) {
+        restore_buf(e->mtp_k_cache,      s->mtp_k);
+        restore_buf(e->mtp_v_cache,      s->mtp_v);
+        restore_buf(e->buf_mtp_h_last,   s->mtp_h_last);
+        restore_buf(e->buf_mtp_emb_batch, s->mtp_pend_emb);
+        restore_buf(e->buf_mtp_h_batch,   s->mtp_pend_h);
+    }
+    return 0;
+}
+
+void q4_engine_free_state(q4_state_snapshot_t *s) {
+    delete s;
+}
+
 // Helper: encode Hyper-Connection mix (res_hc -> cur[2048] + inject[4] in buf_hc_lo_inj[256..259])
 // When skip_norm == true, buf_xn was already computed by the preceding fused hc_combine_and_norm!
 static void encode_hc_mix(q4_engine_t *e, id<MTLComputeCommandEncoder> enc,
@@ -1300,7 +1418,7 @@ static void bind_cached_experts(q4_engine_t *e, int il, id<MTLCommandBuffer> __s
         double start = eng_now_ms();
         auto work = &plan;
         auto offsets = cache.offset;
-        dispatch_apply(3 * plan.loads, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t index) {
+        dispatch_apply(3 * plan.loads, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t index) {
             int id = work->load[index / 3], part = index % 3;
             int slot = work->slot[id];
             uint8_t *dst = slot < capacity ? pool + (part * capacity + slot) * expert_bytes
