@@ -50,4 +50,4 @@ if [[ "$OBS" -eq 1 ]]; then
 fi
 
 echo "[run] Starting native Apple M5 Metal 4 server..."
-./build/qwen4_m5 --serve --port 8080 "${EXTRA_ARGS[@]}"
+./build/qwen4_m5 --serve --port 8080 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
