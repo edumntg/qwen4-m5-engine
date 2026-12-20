@@ -185,6 +185,7 @@ curl -L -o models/qwen4-engram-src.gguf \
   https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf
 
 # 3. Pack into M5-native binaries (10.56 GB GPU core + 11.52 GB NVMe Engram + 286 MB NVMe embed + 8 MB vocab)
+#    Optional: --quant q4 (~19.6 GB, 24-32+ GB Macs), --quant q8 (~37.1 GB, 48-64+ GB Macs), or --dense-q8 (~11.8 GB)
 ./build/pack_m5 models/qwen4-core-src.gguf models/qwen4-engram-src.gguf models/
 
 # 3b. Pack Qwen4's native blk.40 MTP draft layer (472 MB Q4_0 experts -> enables hybrid speculative decode!)

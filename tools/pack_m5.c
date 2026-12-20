@@ -558,19 +558,26 @@ static int gguf_open(gguf_file_t *g, const char *path, int load_vocab) {
 }
 
 // ============================================================================
-// Target M5 Quantization Policy (Optimized for Apple M5 16 GB Unified Memory)
+// Target M5 Quantization Policy (Default: Q2_G128 MoE for Apple M5 16 GB RAM)
 // ============================================================================
+static m5_dtype_t g_exp_dtype   = M5_DTYPE_Q2_G128; // --quant q2 (default) | q4 | q8
+static m5_dtype_t g_dense_dtype = M5_DTYPE_Q4_0;    // --dense-q8 or --quant q8 -> Q8_0
+
 static m5_dtype_t choose_target_dtype(const char *name, uint32_t ggml_type) {
+    (void)ggml_type;
     // 1. All 1D tensors, norms, biases, conv1d, ssm_a, and MoE routers stay F32
     if (strstr(name, "norm") || strstr(name, ".bias") || strstr(name, "conv1d") ||
         strstr(name, "ssm_a") || strstr(name, "ffn_gate_inp")) {
         return M5_DTYPE_F32;
     }
-    // 2. Routed MoE experts (32.2B params = 92% of model) -> ALS-optimal Q2_G128 (2.25 bpw = 9.06 GB)
+    // 2. Routed MoE experts (32.2B params = 92% of model)
+    //    q2 -> Q2_G128 (2.25 bpw = 9.06 GB, fits 16 GB M5 Air)
+    //    q4 -> Q4_0    (4.50 bpw = 18.1 GB, for 24-32+ GB Macs)
+    //    q8 -> Q8_0    (8.50 bpw = 34.2 GB, for 48-64+ GB Macs)
     if (strstr(name, "_exps.")) {
-        return M5_DTYPE_Q2_G128;
+        return g_exp_dtype;
     }
-    // 3. Sensitive small projections -> Q8_0 (high accuracy, tiny footprint)
+    // 3. Sensitive small projections -> always Q8_0 (high accuracy, tiny footprint)
     if (strstr(name, "hc_attn_down_inject") || strstr(name, "hc_ffn_down_inject") ||
         strstr(name, "output_hc_") || strstr(name, "nextn.hc_head_") ||
         strstr(name, "nextn.eh_proj") || strstr(name, "ssm_beta_alpha") ||
@@ -579,8 +586,8 @@ static m5_dtype_t choose_target_dtype(const char *name, uint32_t ggml_type) {
         return M5_DTYPE_Q8_0;
     }
     // 4. All other dense matrices (attn_qkv_gate, ssm_out, attn_q, attn_output,
-    //    hc_*_up, shared experts, output.weight) -> Q4_0 (4.5 bpw, super fast Metal unpack)
-    return M5_DTYPE_Q4_0;
+    //    hc_*_up, shared experts, output.weight) -> Q4_0 (default) or Q8_0 (--dense-q8 / --quant q8)
+    return g_dense_dtype;
 }
 
 // Multi-threaded row conversion worker for a single tensor
@@ -901,26 +908,64 @@ static void pack_mtp_only(const gguf_file_t *g, const char *out_path, double t_s
 }
 
 int main(int argc, char **argv) {
-    if (argc == 4 && strcmp(argv[1], "--mtp-only") == 0) {
+    int mtp_only = 0;
+    const char *pos_args[4] = {0};
+    int n_pos = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--mtp-only") == 0) {
+            mtp_only = 1;
+        } else if (strcmp(argv[i], "--quant") == 0 && i + 1 < argc) {
+            const char *q = argv[++i];
+            if (strcmp(q, "q2") == 0 || strcmp(q, "2") == 0) {
+                g_exp_dtype = M5_DTYPE_Q2_G128; g_dense_dtype = M5_DTYPE_Q4_0;
+            } else if (strcmp(q, "q4") == 0 || strcmp(q, "4") == 0) {
+                g_exp_dtype = M5_DTYPE_Q4_0;    g_dense_dtype = M5_DTYPE_Q4_0;
+            } else if (strcmp(q, "q8") == 0 || strcmp(q, "8") == 0) {
+                g_exp_dtype = M5_DTYPE_Q8_0;    g_dense_dtype = M5_DTYPE_Q8_0;
+            } else {
+                fprintf(stderr, "Unknown --quant '%s' (expected q2, q4, or q8)\n", q);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--dense-q8") == 0) {
+            g_dense_dtype = M5_DTYPE_Q8_0;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            n_pos = 0; break;
+        } else if (n_pos < 4) {
+            pos_args[n_pos++] = argv[i];
+        }
+    }
+
+    if (mtp_only && n_pos == 2) {
         double t_start = now_sec();
         gguf_file_t g;
-        if (gguf_open(&g, argv[2], 0) != 0) return 1;
+        if (gguf_open(&g, pos_args[0], 0) != 0) return 1;
         fcntl(g.fd, F_NOCACHE, 1);
         char path[1024];
-        snprintf(path, sizeof(path), "%s/qwen4_mtp.m5bin", argv[3]);
+        snprintf(path, sizeof(path), "%s/qwen4_mtp.m5bin", pos_args[1]);
         pack_mtp_only(&g, path, t_start);
         close(g.fd);
         free(g.tensors);
         return 0;
     }
-    if (argc < 4) {
-        fprintf(stderr, "Usage: %s <core.gguf> <engram.gguf> <out_dir>\n"
-                        "   or: %s --mtp-only <core.gguf> <out_dir>\n", argv[0], argv[0]);
+    if (n_pos < 3) {
+        fprintf(stderr,
+            "Usage: %s [--quant q2|q4|q8] [--dense-q8] <core.gguf> <engram.gguf> <out_dir>\n"
+            "   or: %s --mtp-only <core.gguf> <out_dir>\n\n"
+            "Quantization presets:\n"
+            "  --quant q2   (default, 10.56 GB) Q2_G128 MoE + Q4_0 dense + Q8_0 critical (fits 16 GB M5 Air)\n"
+            "  --quant q4   (~19.6 GB)          Q4_0 MoE + Q4_0 dense + Q8_0 critical (24-32+ GB Macs)\n"
+            "  --quant q8   (~37.1 GB)          Q8_0 MoE + Q8_0 dense (48-64+ GB Macs; use Q8_0/BF16 GGUF)\n"
+            "  --dense-q8   (~11.8 GB)          Keep Q2_G128 MoE, upgrade dense projections to Q8_0\n",
+            argv[0], argv[0]);
         return 1;
     }
-    const char *core_gguf   = argv[1];
-    const char *engram_gguf = argv[2];
-    const char *out_dir     = argv[3];
+    const char *core_gguf   = pos_args[0];
+    const char *engram_gguf = pos_args[1];
+    const char *out_dir     = pos_args[2];
+    printf("[pack_m5] Quantization policy: MoE experts=%s, dense=%s, critical=Q8_0\n",
+           g_exp_dtype == M5_DTYPE_Q8_0 ? "Q8_0" : (g_exp_dtype == M5_DTYPE_Q4_0 ? "Q4_0" : "Q2_G128"),
+           g_dense_dtype == M5_DTYPE_Q8_0 ? "Q8_0" : "Q4_0");
 
     double t_start = now_sec();
     gguf_file_t g;
