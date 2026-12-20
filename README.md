@@ -200,3 +200,23 @@ curl -L -o models/qwen4-engram-src.gguf \
 ./build/qwen4_m5 -m models --bench-suite -t 0.0
 ./build/qwen4_m5 -m models --profile-spec
 ```
+
+## OpenAI-Compatible API & OpenCode Setup
+
+`--serve` exposes both the local Chat UI (`http://127.0.0.1:8080`) and an **OpenAI-compatible API** (`GET /v1/models`, `POST /v1/chat/completions`) with:
+- Streaming SSE and non-streaming JSON responses
+- Native Qwen4 XML (`<function=...><parameter=...>`) and JSON tool calling (`tools` / `tool_calls` / `role: "tool"`)
+- Automatic KV/GDN prefix reuse across multi-turn tool loops
+
+```bash
+# 1. Start the bare-metal M5 server with 16K context for coding agents
+./build/qwen4_m5 --serve --port 8080 --ctx 16384
+
+# (Optional fast v13 mode with Criticality-Gated FSD)
+./build/qwen4_m5 --serve --port 8080 --ctx 16384 --fast-vocab --fsd-gap 1.80 --fsd-crit 1.65 --draft 7 --mtp-margin 0.50
+
+# 2. Copy the OpenCode config (or install OpenCode: brew install anomalyco/tap/opencode)
+mkdir -p ~/.config/opencode
+cp examples/opencode.json ~/.config/opencode/opencode.json
+opencode
+```

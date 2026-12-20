@@ -1,0 +1,23 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "qwen4-m5": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Qwen4 M5 Bare-Metal",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "local"
+      },
+      "models": {
+        "qwen4-35b-a3b": {
+          "name": "Qwen4-35B-A3B (Apple M5 Metal 4)",
+          "limit": {
+            "context": 16384,
+            "output": 4096
+          }
+        }
+      }
+    }
+  },
+  "model": "qwen4-m5/qwen4-35b-a3b"
+}

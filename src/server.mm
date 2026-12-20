@@ -3,6 +3,7 @@
 // Keeps the 10.14 GB GPU model resident & warm in unified memory across multi-turn chats.
 // Zero external dependencies (no Node, no Python, no third-party HTTP libraries).
 
+#import <Foundation/Foundation.h>
 #include "server.h"
 #include "m5_format.h"
 
@@ -202,7 +203,7 @@ static bool read_http_request(int fd, std::string &method, std::string &path, st
     size_t header_end = std::string::npos;
     size_t content_len = 0;
 
-    while (raw.size() < 4 * 1024 * 1024) {
+    while (raw.size() < 16 * 1024 * 1024) {
         ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
         if (n <= 0) break;
         raw.append(tmp, (size_t)n);
@@ -255,6 +256,221 @@ static void send_http_response(int fd, int status, const char *status_text,
         status, status_text, content_type, len);
     send_all(fd, hdr, (size_t)hlen);
     if (len > 0) send_all(fd, body, len);
+}
+
+static std::string nsstr_to_std(NSString *s) {
+    if (!s || ![s isKindOfClass:[NSString class]]) return "";
+    const char *u = [s UTF8String];
+    return u ? std::string(u) : "";
+}
+
+static std::string json_serialize_obj(id obj) {
+    if (!obj) return "";
+    NSError *err = nil;
+    NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:0 error:&err];
+    if (!d || err) return "";
+    return std::string((const char *)d.bytes, d.length);
+}
+
+static std::string extract_message_content(id contentObj) {
+    if (!contentObj || contentObj == [NSNull null]) return "";
+    if ([contentObj isKindOfClass:[NSString class]]) return nsstr_to_std((NSString *)contentObj);
+    if ([contentObj isKindOfClass:[NSArray class]]) {
+        std::string out;
+        for (id part in (NSArray *)contentObj) {
+            if ([part isKindOfClass:[NSString class]]) {
+                out += nsstr_to_std((NSString *)part);
+            } else if ([part isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *pd = (NSDictionary *)part;
+                NSString *txt = pd[@"text"];
+                if ([txt isKindOfClass:[NSString class]]) out += nsstr_to_std(txt);
+            }
+        }
+        return out;
+    }
+    return "";
+}
+
+struct ParsedToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments;
+};
+
+static bool parse_qwen_tool_call(const std::string &raw, int call_idx, ParsedToolCall &out) {
+    char idbuf[64];
+    snprintf(idbuf, sizeof(idbuf), "call_%lld_%d", (long long)time(NULL), call_idx);
+
+    // 1. Native Qwen3.5/Qwen4 XML format: <function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>
+    size_t fn_pos = raw.find("<function=");
+    if (fn_pos != std::string::npos) {
+        size_t name_start = fn_pos + 10;
+        size_t name_end = raw.find('>', name_start);
+        if (name_end != std::string::npos && name_end > name_start) {
+            std::string name = raw.substr(name_start, name_end - name_start);
+            while (!name.empty() && isspace((unsigned char)name.back())) name.pop_back();
+            NSMutableDictionary *args = [NSMutableDictionary dictionary];
+            size_t pos = name_end + 1;
+            const std::string p_open = "<parameter=";
+            const std::string p_close = "</parameter>";
+            while ((pos = raw.find(p_open, pos)) != std::string::npos) {
+                size_t k_start = pos + p_open.size();
+                size_t k_end = raw.find('>', k_start);
+                if (k_end == std::string::npos) break;
+                std::string key = raw.substr(k_start, k_end - k_start);
+                size_t v_start = k_end + 1;
+                size_t v_end = raw.find(p_close, v_start);
+                if (v_end == std::string::npos) break;
+                std::string val = raw.substr(v_start, v_end - v_start);
+                if (!val.empty() && val.front() == '\n') val.erase(0, 1);
+                if (!val.empty() && val.back() == '\n') val.pop_back();
+
+                NSString *nsKey = [NSString stringWithUTF8String:key.c_str()];
+                if (nsKey) {
+                    // Try parsing as JSON value (number, bool, object, array), else keep as string
+                    id parsedVal = nil;
+                    if (!val.empty() && (val[0] == '{' || val[0] == '[' || val == "true" || val == "false" || val == "null" ||
+                                         (val[0] >= '0' && val[0] <= '9') || val[0] == '-')) {
+                        NSData *vd = [NSData dataWithBytes:val.data() length:val.size()];
+                        NSError *verr = nil;
+                        id vobj = [NSJSONSerialization JSONObjectWithData:vd options:NSJSONReadingFragmentsAllowed error:&verr];
+                        if (vobj && !verr) parsedVal = vobj;
+                    }
+                    if (!parsedVal) {
+                        parsedVal = [NSString stringWithUTF8String:val.c_str()];
+                        if (!parsedVal) parsedVal = @"";
+                    }
+                    args[nsKey] = parsedVal;
+                }
+                pos = v_end + p_close.size();
+            }
+            out.id = idbuf;
+            out.name = name;
+            out.arguments = json_serialize_obj(args);
+            if (out.arguments.empty()) out.arguments = "{}";
+            return !out.name.empty();
+        }
+    }
+
+    // 2. Fallback JSON format: {"name": "...", "arguments": {...}}
+    size_t a = raw.find('{');
+    size_t b = raw.rfind('}');
+    if (a == std::string::npos || b == std::string::npos || b < a) return false;
+    std::string sub = raw.substr(a, b - a + 1);
+    NSData *data = [NSData dataWithBytes:sub.data() length:sub.size()];
+    NSError *err = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+    if (![obj isKindOfClass:[NSDictionary class]] || err) return false;
+    NSDictionary *d = (NSDictionary *)obj;
+    std::string name = nsstr_to_std(d[@"name"]);
+    if (name.empty()) return false;
+    id argsObj = d[@"arguments"];
+    std::string args_str = "{}";
+    if ([argsObj isKindOfClass:[NSString class]]) {
+        args_str = nsstr_to_std((NSString *)argsObj);
+        if (args_str.empty()) args_str = "{}";
+    } else if ([argsObj isKindOfClass:[NSDictionary class]] || [argsObj isKindOfClass:[NSArray class]]) {
+        args_str = json_serialize_obj(argsObj);
+    }
+    out.id = idbuf;
+    out.name = name;
+    out.arguments = args_str;
+    return true;
+}
+
+static std::string build_qwen_chatml_from_openai(NSDictionary *req, bool &think_enabled) {
+    NSArray *messages = req[@"messages"];
+    NSArray *tools    = req[@"tools"];
+    bool has_tools = [tools isKindOfClass:[NSArray class]] && tools.count > 0;
+
+    std::string sys_prompt;
+    size_t start_idx = 0;
+    if ([messages isKindOfClass:[NSArray class]] && messages.count > 0) {
+        NSDictionary *m0 = messages[0];
+        if ([m0 isKindOfClass:[NSDictionary class]]) {
+            std::string r0 = nsstr_to_std(m0[@"role"]);
+            if (r0 == "system" || r0 == "developer") {
+                sys_prompt = extract_message_content(m0[@"content"]);
+                start_idx = 1;
+            }
+        }
+    }
+
+    std::string out;
+    if (!sys_prompt.empty() || has_tools) {
+        out += "<|im_start|>system\n";
+        if (!sys_prompt.empty()) {
+            out += sys_prompt;
+        } else {
+            out += "You are a helpful coding assistant.";
+        }
+        if (has_tools) {
+            out += "\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n";
+            for (id t in tools) {
+                if ([t isKindOfClass:[NSDictionary class]]) {
+                    out += json_serialize_obj(t);
+                    out += "\n";
+                }
+            }
+            out += "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+                   "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>";
+        }
+        out += "<|im_end|>\n";
+    }
+
+    if ([messages isKindOfClass:[NSArray class]]) {
+        for (NSUInteger i = start_idx; i < messages.count; ++i) {
+            id item = messages[i];
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *m = (NSDictionary *)item;
+            std::string role = nsstr_to_std(m[@"role"]);
+            std::string content = extract_message_content(m[@"content"]);
+
+            if (role == "system" || role == "developer") {
+                out += "<|im_start|>system\n" + content + "<|im_end|>\n";
+            } else if (role == "user") {
+                out += "<|im_start|>user\n" + content + "<|im_end|>\n";
+            } else if (role == "tool") {
+                out += "<|im_start|>user\n<tool_response>\n" + content + "\n</tool_response><|im_end|>\n";
+            } else if (role == "assistant") {
+                out += "<|im_start|>assistant\n";
+                if (!content.empty()) out += content;
+                NSArray *tcs = m[@"tool_calls"];
+                if ([tcs isKindOfClass:[NSArray class]] && tcs.count > 0) {
+                    for (id tc in tcs) {
+                        if (![tc isKindOfClass:[NSDictionary class]]) continue;
+                        NSDictionary *fn = tc[@"function"];
+                        if (![fn isKindOfClass:[NSDictionary class]]) continue;
+                        std::string fname = nsstr_to_std(fn[@"name"]);
+                        std::string fargs = nsstr_to_std(fn[@"arguments"]);
+                        if (!content.empty()) out += "\n";
+                        out += "<tool_call>\n<function=" + fname + ">\n";
+                        if (!fargs.empty()) {
+                            NSData *ad = [NSData dataWithBytes:fargs.data() length:fargs.size()];
+                            NSError *aerr = nil;
+                            id aobj = [NSJSONSerialization JSONObjectWithData:ad options:0 error:&aerr];
+                            if ([aobj isKindOfClass:[NSDictionary class]] && !aerr) {
+                                for (id k in (NSDictionary *)aobj) {
+                                    std::string ks = nsstr_to_std(k);
+                                    id v = ((NSDictionary *)aobj)[k];
+                                    std::string vs = [v isKindOfClass:[NSString class]] ? nsstr_to_std(v) : json_serialize_obj(v);
+                                    out += "<parameter=" + ks + ">\n" + vs + "\n</parameter>\n";
+                                }
+                            }
+                        }
+                        out += "</function>\n</tool_call>";
+                    }
+                }
+                out += "<|im_end|>\n";
+            }
+        }
+    }
+
+    out += "<|im_start|>assistant\n";
+    if (!think_enabled) {
+        out += "<think>\n\n</think>\n\n";
+    }
+    return out;
 }
 
 static std::string read_file_string(const char *path) {
@@ -316,7 +532,8 @@ int q4_server_run(q4_engine_t *eng,
     q4_engine_memory_stats(eng, &rss_gb, &gpu_gb);
     printf("\n========================================================================\n");
     printf("  Qwen4-35B-A3B (+ 20B Engram) — Bare-Metal M5 Chat UI\n");
-    printf("  Open:  http://127.0.0.1:%d\n", port);
+    printf("  Open:  http://127.0.0.1:%d  (Chat UI)\n", port);
+    printf("  API:   http://127.0.0.1:%d/v1 (OpenAI-compatible for OpenCode / Cline / Aider)\n", port);
     printf("  Mem:   Metal GPU %.2f GB | Host RSS %.2f GB | Engram streamed\n", gpu_gb, rss_gb);
     printf("  Press Ctrl+C to stop.\n");
     printf("========================================================================\n\n");
@@ -354,9 +571,445 @@ int q4_server_run(q4_engine_t *eng,
                 "HTTP/1.1 204 No Content\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                "Access-Control-Allow-Headers: Content-Type\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
                 "Connection: close\r\n\r\n";
             send_all(cfd, opt, strlen(opt));
+            close(cfd);
+            continue;
+        }
+
+        if (method == "GET" && (path == "/v1/models" || path == "/models")) {
+            char mbuf[512];
+            int mlen = snprintf(mbuf, sizeof(mbuf),
+                "{\"object\":\"list\",\"data\":["
+                "{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":%lld,"
+                "\"owned_by\":\"local\",\"context_length\":%d}"
+                "]}",
+                (long long)time(NULL), max_ctx);
+            send_http_response(cfd, 200, "OK", "application/json", mbuf, (size_t)mlen);
+            close(cfd);
+            continue;
+        }
+
+        if (method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")) {
+            @autoreleasepool {
+                NSError *jerr = nil;
+                NSData *jdata = [NSData dataWithBytes:body.data() length:body.size()];
+                id parsed = [NSJSONSerialization JSONObjectWithData:jdata options:0 error:&jerr];
+                if (![parsed isKindOfClass:[NSDictionary class]] || jerr) {
+                    const char *err = "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}";
+                    send_http_response(cfd, 400, "Bad Request", "application/json", err, strlen(err));
+                    close(cfd);
+                    continue;
+                }
+                NSDictionary *req = (NSDictionary *)parsed;
+                std::string req_model = nsstr_to_std(req[@"model"]);
+                if (req_model.empty()) req_model = "qwen4-35b-a3b";
+
+                bool stream = false;
+                if ([req[@"stream"] respondsToSelector:@selector(boolValue)]) {
+                    stream = [req[@"stream"] boolValue];
+                }
+                double temp_d = 0.0, top_p_d = 0.95, top_k_d = 20.0;
+                int max_new = 2048;
+                if ([req[@"temperature"] respondsToSelector:@selector(doubleValue)]) temp_d = [req[@"temperature"] doubleValue];
+                if ([req[@"top_p"] respondsToSelector:@selector(doubleValue)])       top_p_d = [req[@"top_p"] doubleValue];
+                if ([req[@"top_k"] respondsToSelector:@selector(doubleValue)])       top_k_d = [req[@"top_k"] doubleValue];
+                if ([req[@"max_completion_tokens"] respondsToSelector:@selector(intValue)]) {
+                    max_new = [req[@"max_completion_tokens"] intValue];
+                } else if ([req[@"max_tokens"] respondsToSelector:@selector(intValue)]) {
+                    max_new = [req[@"max_tokens"] intValue];
+                }
+                if (max_new < 1) max_new = 1;
+                if (max_new > max_ctx - 32) max_new = max_ctx - 32;
+
+                bool think = false;
+                if ([req[@"think"] respondsToSelector:@selector(boolValue)]) think = [req[@"think"] boolValue];
+
+                std::vector<std::string> stop_seqs;
+                id stopObj = req[@"stop"];
+                if ([stopObj isKindOfClass:[NSString class]]) {
+                    std::string s = nsstr_to_std((NSString *)stopObj);
+                    if (!s.empty()) stop_seqs.push_back(s);
+                } else if ([stopObj isKindOfClass:[NSArray class]]) {
+                    for (id sitem in (NSArray *)stopObj) {
+                        std::string s = nsstr_to_std(sitem);
+                        if (!s.empty()) stop_seqs.push_back(s);
+                    }
+                }
+
+                std::string full_prompt = build_qwen_chatml_from_openai(req, think);
+                int n_prompt = q4_tokenizer_encode(tok, full_prompt.c_str(), turn_toks.data(), max_ctx - 1);
+                if (n_prompt <= 0) {
+                    const char *err = "{\"error\":{\"message\":\"Tokenization failed\",\"type\":\"invalid_request_error\"}}";
+                    send_http_response(cfd, 400, "Bad Request", "application/json", err, strlen(err));
+                    close(cfd);
+                    continue;
+                }
+                if (n_prompt >= max_ctx - 8) {
+                    const char *err = "{\"error\":{\"message\":\"Prompt exceeds context length. Restart server with larger --ctx (e.g. --ctx 16384).\",\"type\":\"invalid_request_error\"}}";
+                    send_http_response(cfd, 400, "Bad Request", "application/json", err, strlen(err));
+                    close(cfd);
+                    continue;
+                }
+                if (n_prompt + max_new >= max_ctx) {
+                    max_new = max_ctx - n_prompt - 2;
+                    if (max_new < 1) max_new = 1;
+                }
+
+                // Prefix-preserving KV/GDN cache reuse: if the entire cached history[0..cur_pos-1]
+                // matches turn_toks[0..cur_pos-1] and we have at least 1 new token to prefill, reuse it!
+                bool prefix_hit = (cur_pos > 0 && cur_pos < n_prompt);
+                if (prefix_hit) {
+                    for (int i = 0; i < cur_pos; ++i) {
+                        if (history[(size_t)i] != turn_toks[(size_t)i]) { prefix_hit = false; break; }
+                    }
+                }
+                if (!prefix_hit) {
+                    q4_engine_reset(eng);
+                    cur_pos = 0;
+                    last_turn_ended_with_im_end = true;
+                }
+
+                int delta_start = cur_pos;
+                int n_delta = n_prompt - delta_start;
+                int32_t prev1 = (cur_pos >= 1) ? history[(size_t)(cur_pos - 1)] : -1;
+                int32_t prev2 = (cur_pos >= 2) ? history[(size_t)(cur_pos - 2)] : -1;
+
+                q4_gen_params_t gp = {
+                    .temperature    = (float)temp_d,
+                    .top_p          = (float)top_p_d,
+                    .top_k          = (int)top_k_d,
+                    .max_new_tokens = max_new,
+                    .max_ctx        = max_ctx,
+                    .seed           = rng
+                };
+
+                char cmpl_id[64];
+                long long created_ts = (long long)time(NULL);
+                snprintf(cmpl_id, sizeof(cmpl_id), "chatcmpl-%lld-%u", created_ts, (unsigned)(rng & 0xFFFFu));
+
+                if (stream) {
+                    const char *sse_hdr =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream; charset=utf-8\r\n"
+                        "Cache-Control: no-cache, no-transform\r\n"
+                        "Access-Control-Allow-Origin: *\r\n"
+                        "X-Accel-Buffering: no\r\n"
+                        "Connection: close\r\n\r\n";
+                    if (!send_all(cfd, sse_hdr, strlen(sse_hdr))) {
+                        close(cfd);
+                        continue;
+                    }
+                }
+
+                double t_pf0 = srv_now_ms();
+                const float *logits = q4_engine_prefill(eng, turn_toks.data() + delta_start, n_delta, cur_pos, prev1, prev2);
+                double pf_ms = srv_now_ms() - t_pf0;
+                double pf_tps = (pf_ms > 0.01) ? ((double)n_delta / (pf_ms * 1e-3)) : 0.0;
+
+                for (int i = 0; i < n_delta; ++i) history[(size_t)(cur_pos + i)] = turn_toks[(size_t)(delta_start + i)];
+                cur_pos += n_delta;
+
+                double t_dec0 = srv_now_ms();
+                int n_gen = 0;
+                bool client_ok = true;
+                bool finished = false;
+                bool hit_length = false;
+                last_turn_ended_with_im_end = false;
+                q4_spec_stats_t sstats;
+                memset(&sstats, 0, sizeof(sstats));
+
+                std::string utf8_pending;
+                std::string text_accum;
+                std::string pending_visible;
+                std::string tool_buf;
+                bool in_tool_call = false;
+                std::vector<ParsedToolCall> tool_calls;
+                char piece[512];
+
+                auto send_sse_chunk = [&](const std::string &delta_json, const char *finish_reason, bool with_usage) -> bool {
+                    std::string ev = "data: {\"id\":\"";
+                    ev += cmpl_id;
+                    ev += "\",\"object\":\"chat.completion.chunk\",\"created\":";
+                    ev += std::to_string(created_ts);
+                    ev += ",\"model\":\"";
+                    json_append_escaped(ev, req_model.data(), req_model.size());
+                    ev += "\",\"choices\":[{\"index\":0,\"delta\":";
+                    ev += delta_json;
+                    ev += ",\"finish_reason\":";
+                    if (finish_reason) {
+                        ev += "\"";
+                        ev += finish_reason;
+                        ev += "\"";
+                    } else {
+                        ev += "null";
+                    }
+                    ev += "}]";
+                    if (with_usage) {
+                        char ubuf[160];
+                        snprintf(ubuf, sizeof(ubuf),
+                                 ",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}",
+                                 n_prompt, n_gen, n_prompt + n_gen);
+                        ev += ubuf;
+                    }
+                    ev += "}\n\n";
+                    if (!send_all(cfd, ev.data(), ev.size())) {
+                        client_ok = false;
+                        return false;
+                    }
+                    return true;
+                };
+
+                if (stream) {
+                    send_sse_chunk("{\"role\":\"assistant\",\"content\":\"\"}", NULL, false);
+                }
+
+                auto emit_visible_text = [&](const std::string &txt) -> bool {
+                    if (txt.empty()) return true;
+                    text_accum += txt;
+                    if (!stream) return true;
+                    std::string dj = "{\"content\":\"";
+                    json_append_escaped(dj, txt.data(), txt.size());
+                    dj += "\"}";
+                    return send_sse_chunk(dj, NULL, false);
+                };
+
+                auto emit_tool_call_sse = [&](const ParsedToolCall &tc, int tc_index) -> bool {
+                    if (!stream) return true;
+                    std::string dj = "{\"tool_calls\":[{\"index\":";
+                    dj += std::to_string(tc_index);
+                    dj += ",\"id\":\"";
+                    json_append_escaped(dj, tc.id.data(), tc.id.size());
+                    dj += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+                    json_append_escaped(dj, tc.name.data(), tc.name.size());
+                    dj += "\",\"arguments\":\"";
+                    json_append_escaped(dj, tc.arguments.data(), tc.arguments.size());
+                    dj += "\"}}]}";
+                    return send_sse_chunk(dj, NULL, false);
+                };
+
+                const std::string tc_open  = "<tool_call>";
+                const std::string tc_close = "</tool_call>";
+
+                auto process_decoded_str = [&](const std::string &chunk) -> bool {
+                    pending_visible += chunk;
+                    // Check custom stop sequences
+                    for (const auto &ss : stop_seqs) {
+                        size_t sp = pending_visible.find(ss);
+                        if (sp != std::string::npos) {
+                            if (!in_tool_call && sp > 0) emit_visible_text(pending_visible.substr(0, sp));
+                            pending_visible.clear();
+                            finished = true;
+                            return false;
+                        }
+                    }
+
+                    for (;;) {
+                        if (!in_tool_call) {
+                            size_t op = pending_visible.find(tc_open);
+                            if (op != std::string::npos) {
+                                if (op > 0) {
+                                    if (!emit_visible_text(pending_visible.substr(0, op))) return false;
+                                }
+                                pending_visible.erase(0, op + tc_open.size());
+                                in_tool_call = true;
+                                tool_buf.clear();
+                                continue;
+                            }
+                            // Hold back a short suffix if it might be the start of "<tool_call>"
+                            size_t keep = 0;
+                            size_t max_k = std::min(pending_visible.size(), tc_open.size() - 1);
+                            for (size_t k = max_k; k > 0; --k) {
+                                if (pending_visible.compare(pending_visible.size() - k, k, tc_open, 0, k) == 0) {
+                                    keep = k;
+                                    break;
+                                }
+                            }
+                            if (pending_visible.size() > keep) {
+                                size_t emit_n = pending_visible.size() - keep;
+                                // If we already parsed a tool call, stop immediately if the model starts
+                                // generating non-whitespace prose instead of another <tool_call>.
+                                if (!tool_calls.empty()) {
+                                    bool has_non_ws = false;
+                                    for (size_t k = 0; k < emit_n; ++k) {
+                                        if (!isspace((unsigned char)pending_visible[k])) { has_non_ws = true; break; }
+                                    }
+                                    if (has_non_ws) {
+                                        pending_visible.clear();
+                                        finished = true;
+                                        return false;
+                                    }
+                                    pending_visible.erase(0, emit_n);
+                                    break;
+                                }
+                                if (!emit_visible_text(pending_visible.substr(0, emit_n))) return false;
+                                pending_visible.erase(0, emit_n);
+                            }
+                            break;
+                        } else {
+                            size_t cp = pending_visible.find(tc_close);
+                            if (cp != std::string::npos) {
+                                tool_buf += pending_visible.substr(0, cp);
+                                pending_visible.erase(0, cp + tc_close.size());
+                                in_tool_call = false;
+                                ParsedToolCall ptc;
+                                if (parse_qwen_tool_call(tool_buf, (int)tool_calls.size(), ptc)) {
+                                    int tc_idx = (int)tool_calls.size();
+                                    tool_calls.push_back(ptc);
+                                    if (!emit_tool_call_sse(ptc, tc_idx)) return false;
+                                } else {
+                                    // Malformed tool call fallback: emit raw text
+                                    if (!emit_visible_text(tc_open + tool_buf + tc_close)) return false;
+                                }
+                                tool_buf.clear();
+                                continue;
+                            } else {
+                                // Keep buffering tool call JSON until </tool_call>
+                                if (pending_visible.size() > tc_close.size()) {
+                                    size_t move_n = pending_visible.size() - tc_close.size();
+                                    tool_buf += pending_visible.substr(0, move_n);
+                                    pending_visible.erase(0, move_n);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    return true;
+                };
+
+                auto handle_oai_token = [&](int32_t tid) -> bool {
+                    int plen = q4_tokenizer_decode_token(tok, tid, piece, sizeof(piece));
+                    if (plen > 0) {
+                        utf8_pending.append(piece, (size_t)plen);
+                        size_t ready = utf8_complete_prefix_len(utf8_pending);
+                        if (ready > 0) {
+                            std::string chunk = utf8_pending.substr(0, ready);
+                            utf8_pending.erase(0, ready);
+                            return process_decoded_str(chunk);
+                        }
+                    }
+                    return true;
+                };
+
+                int32_t first_id = (gp.temperature <= 1e-5f || gp.top_k == 1)
+                    ? q4_engine_greedy_token(eng)
+                    : q4_sample_token(logits, &gp, &rng);
+                history[(size_t)cur_pos] = first_id;
+                n_gen++;
+
+                if (first_id == (int32_t)tok->eos_id || first_id == tok->id_im_end || first_id == tok->id_endoftext) {
+                    last_turn_ended_with_im_end = true;
+                    finished = true;
+                } else {
+                    handle_oai_token(first_id);
+                }
+
+                while (!finished && client_ok && n_gen < gp.max_new_tokens && cur_pos + 1 < max_ctx) {
+                    int rem = gp.max_new_tokens - n_gen;
+                    int kd = (5 < rem) ? 5 : rem;
+                    int32_t emitted[Q4_SPEC_MAX_B];
+                    int n_emit = q4_engine_spec_step_limited(eng, history.data(), cur_pos, &gp, &rng, kd, 2, rem, emitted, &sstats);
+                    int prev_pos = cur_pos;
+                    cur_pos += n_emit;
+                    for (int j = 0; j < n_emit && n_gen < gp.max_new_tokens; ++j) {
+                        int32_t nt = emitted[j];
+                        history[(size_t)(prev_pos + 1 + j)] = nt;
+                        n_gen++;
+                        if (nt == (int32_t)tok->eos_id || nt == tok->id_im_end || nt == tok->id_endoftext) {
+                            last_turn_ended_with_im_end = true;
+                            finished = true;
+                            break;
+                        }
+                        if (!handle_oai_token(nt)) break;
+                    }
+                }
+                if (!finished && n_gen >= gp.max_new_tokens) hit_length = true;
+
+                // Advance final token so KV/GDN state is clean for next turn's prefix match
+                if (cur_pos + 1 < max_ctx) {
+                    int32_t p1 = (cur_pos >= 1) ? history[(size_t)(cur_pos - 1)] : -1;
+                    int32_t p2 = (cur_pos >= 2) ? history[(size_t)(cur_pos - 2)] : -1;
+                    q4_engine_forward_token(eng, history[(size_t)cur_pos], p1, p2, cur_pos, 0);
+                    cur_pos++;
+                }
+
+                // Flush remaining UTF-8 / text buffer
+                if (client_ok) {
+                    if (!utf8_pending.empty()) {
+                        process_decoded_str(utf8_pending);
+                        utf8_pending.clear();
+                    }
+                    if (!pending_visible.empty()) {
+                        if (in_tool_call) {
+                            tool_buf += pending_visible;
+                            emit_visible_text(tc_open + tool_buf);
+                        } else {
+                            emit_visible_text(pending_visible);
+                        }
+                        pending_visible.clear();
+                    }
+                }
+
+                const char *finish_reason = !tool_calls.empty() ? "tool_calls" : (hit_length ? "length" : "stop");
+                double dec_ms = srv_now_ms() - t_dec0;
+                int dec_steps = (n_gen > 1) ? (n_gen - 1) : n_gen;
+                double dec_tps = (dec_steps > 0 && dec_ms > 0.1) ? ((double)dec_steps / (dec_ms * 1e-3)) : 0.0;
+
+                if (stream) {
+                    if (client_ok) {
+                        send_sse_chunk("{}", finish_reason, true);
+                        const char *done = "data: [DONE]\n\n";
+                        send_all(cfd, done, strlen(done));
+                    }
+                } else {
+                    std::string resp = "{\"id\":\"";
+                    resp += cmpl_id;
+                    resp += "\",\"object\":\"chat.completion\",\"created\":";
+                    resp += std::to_string(created_ts);
+                    resp += ",\"model\":\"";
+                    json_append_escaped(resp, req_model.data(), req_model.size());
+                    resp += "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":";
+                    if (text_accum.empty() && !tool_calls.empty()) {
+                        resp += "null";
+                    } else {
+                        resp += "\"";
+                        json_append_escaped(resp, text_accum.data(), text_accum.size());
+                        resp += "\"";
+                    }
+                    if (!tool_calls.empty()) {
+                        resp += ",\"tool_calls\":[";
+                        for (size_t i = 0; i < tool_calls.size(); ++i) {
+                            if (i > 0) resp += ",";
+                            resp += "{\"id\":\"";
+                            json_append_escaped(resp, tool_calls[i].id.data(), tool_calls[i].id.size());
+                            resp += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+                            json_append_escaped(resp, tool_calls[i].name.data(), tool_calls[i].name.size());
+                            resp += "\",\"arguments\":\"";
+                            json_append_escaped(resp, tool_calls[i].arguments.data(), tool_calls[i].arguments.size());
+                            resp += "\"}}";
+                        }
+                        resp += "]";
+                    }
+                    resp += "},\"finish_reason\":\"";
+                    resp += finish_reason;
+                    resp += "\"}],\"usage\":{\"prompt_tokens\":";
+                    resp += std::to_string(n_prompt);
+                    resp += ",\"completion_tokens\":";
+                    resp += std::to_string(n_gen);
+                    resp += ",\"total_tokens\":";
+                    resp += std::to_string(n_prompt + n_gen);
+                    resp += "}}";
+                    send_http_response(cfd, 200, "OK", "application/json", resp.data(), resp.size());
+                }
+
+                printf("[v1/chat] %s prefill %d/%d tok (%.1f tok/s) | decode %d tok (%.2f tok/s, %.2f tok/step) | tools=%zu | ctx %d/%d\n",
+                       prefix_hit ? "cache-hit" : "fresh",
+                       n_delta, n_prompt, pf_tps, dec_steps, dec_tps,
+                       sstats.n_steps > 0 ? (double)sstats.n_emitted / (double)sstats.n_steps : 1.0,
+                       tool_calls.size(), cur_pos, max_ctx);
+                fflush(stdout);
+            }
             close(cfd);
             continue;
         }
