@@ -579,13 +579,16 @@ int q4_server_run(q4_engine_t *eng,
         }
 
         if (method == "GET" && (path == "/v1/models" || path == "/models")) {
-            char mbuf[512];
+            char mbuf[768];
+            long long now_ts = (long long)time(NULL);
             int mlen = snprintf(mbuf, sizeof(mbuf),
                 "{\"object\":\"list\",\"data\":["
+                "{\"id\":\"qwen4-35b-a3b-uncensored\",\"object\":\"model\",\"created\":%lld,"
+                "\"owned_by\":\"local\",\"context_length\":%d},"
                 "{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":%lld,"
                 "\"owned_by\":\"local\",\"context_length\":%d}"
                 "]}",
-                (long long)time(NULL), max_ctx);
+                now_ts, max_ctx, now_ts, max_ctx);
             send_http_response(cfd, 200, "OK", "application/json", mbuf, (size_t)mlen);
             close(cfd);
             continue;

@@ -9,6 +9,13 @@
         "apiKey": "local"
       },
       "models": {
+        "qwen4-35b-a3b-uncensored": {
+          "name": "Qwen4-35B-A3B Uncensored (Apple M5 Metal 4)",
+          "limit": {
+            "context": 16384,
+            "output": 4096
+          }
+        },
         "qwen4-35b-a3b": {
           "name": "Qwen4-35B-A3B (Apple M5 Metal 4)",
           "limit": {
@@ -19,5 +26,5 @@
       }
     }
   },
-  "model": "qwen4-m5/qwen4-35b-a3b"
+  "model": "qwen4-m5/qwen4-35b-a3b-uncensored"
 }

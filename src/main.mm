@@ -11,6 +11,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <unistd.h>
 
 static void print_routes(const q4_spec_stats_t &s) {
     if (!s.unique_experts) return;
@@ -71,6 +72,7 @@ static void print_usage(const char *prog) {
 
 int main(int argc, char **argv) {
     const char *model_dir = "models";
+    int model_explicit = 0;
     const char *metal_src = "src/kernels.metal";
     const char *web_html  = "web/index.html";
     const char *prompt    = "Explain in three crisp sentences how Mixture-of-Experts models save compute.";
@@ -111,7 +113,7 @@ int main(int argc, char **argv) {
     };
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) model_dir = argv[++i];
+        if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) { model_dir = argv[++i]; model_explicit = 1; }
         else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) metal_src = argv[++i];
         else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) gp.max_new_tokens = atoi(argv[++i]);
@@ -177,6 +179,10 @@ int main(int argc, char **argv) {
     //   - --fast-vocab (fast greedy verify over ASCII/code + prompt blocks)
     //   - MTP-Only Criticality-Gated FSD (1.80 / 1.65, auto-disabled inside <tool_call>!)
     if (serve_mode) {
+        if (!model_explicit && access("models_uncensored/qwen4_core.m5bin", R_OK) == 0) {
+            model_dir = "models_uncensored";
+            fprintf(stderr, "[server] Auto-selected default uncensored model directory: %s\n", model_dir);
+        }
         if (!ctx_explicit) gp.max_ctx = 16384;
         if (!lossless_flag) {
             if (!spec_explicit)   spec_mode = 3; // hybrid + verified prompt copy
