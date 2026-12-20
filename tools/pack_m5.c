@@ -699,38 +699,93 @@ static void pack_vocab(const gguf_file_t *g, const char *out_path) {
            out_path, g->n_vocab, g->n_merges, g->eos_id);
 }
 
+static inline uint8_t nearest_iq4nl(float v, float d) {
+    uint8_t best = 0;
+    float best_err = 1e30f;
+    for (int k = 0; k < 16; ++k) {
+        float err = fabsf(v - d * (float)KVALUES_IQ4NL[k]);
+        if (err < best_err) { best_err = err; best = (uint8_t)k; }
+    }
+    return best;
+}
+
+static void quantize_row_iq4_nl(const float *x, uint8_t *dst, int64_t n) {
+    int64_t nb = n / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float *xb = x + b * 32;
+        float max_pos = 0.0f, max_neg = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            if (xb[j] > max_pos) max_pos = xb[j];
+            if (-xb[j] > max_neg) max_neg = -xb[j];
+        }
+        float d = fmaxf(max_neg / 127.0f, max_pos / 113.0f);
+        uint16_t dh = f32_to_fp16(d);
+        float d_h = fp16_to_f32(dh);
+        uint8_t *p = dst + b * 18;
+        memcpy(p, &dh, 2);
+        uint8_t *qs = p + 2;
+        for (int j = 0; j < 16; ++j) {
+            uint8_t q0 = (d_h > 0.0f) ? nearest_iq4nl(xb[j],      d_h) : 8;
+            uint8_t q1 = (d_h > 0.0f) ? nearest_iq4nl(xb[j + 16], d_h) : 8;
+            qs[j] = (uint8_t)((q0 & 0xF) | ((q1 & 0xF) << 4));
+        }
+    }
+}
+
 static void pack_embed(const gguf_file_t *g, const gguf_tensor_t *t, const char *out_path) {
     int out_fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (out_fd < 0) { perror("open embed out"); exit(1); }
+    uint64_t dst_row_bytes = ggml_row_bytes(GGML_T_IQ4_NL, t->dims[0]);
     m5_embed_header_t hdr = {
         .magic       = M5_EMBED_MAGIC,
         .version     = 1,
         .dtype       = M5_DTYPE_IQ4_NL,
         .hidden_size = (uint32_t)t->dims[0],
         .vocab_size  = t->dims[1],
-        .row_bytes   = ggml_row_bytes(GGML_T_IQ4_NL, t->dims[0]),
+        .row_bytes   = dst_row_bytes,
         .data_offset = 4096
     };
     uint8_t page[4096] = {0};
     memcpy(page, &hdr, sizeof(hdr));
     write_all(out_fd, page, 4096);
 
-    // Stream copy (or convert to IQ4_NL if needed; UD-Q4_K_S already stores token_embd as IQ4_NL!)
-    const size_t chunk_sz = 16 * 1024 * 1024;
-    uint8_t *buf = (uint8_t *)malloc(chunk_sz);
-    uint64_t left = t->src_bytes;
-    uint64_t src_off = g->data_start + t->offset;
-    while (left > 0) {
-        size_t n = left > chunk_sz ? chunk_sz : (size_t)left;
-        ssize_t r = pread(g->fd, buf, n, (off_t)src_off);
-        if (r != (ssize_t)n) { perror("pread embed"); exit(1); }
-        write_all(out_fd, buf, n);
-        src_off += n; left -= n;
+    uint64_t total_out_bytes = dst_row_bytes * t->dims[1];
+    if (t->ggml_type == GGML_T_IQ4_NL) {
+        // Fast zero-conversion stream copy when source is already IQ4_NL
+        const size_t chunk_sz = 16 * 1024 * 1024;
+        uint8_t *buf = (uint8_t *)malloc(chunk_sz);
+        uint64_t left = t->src_bytes;
+        uint64_t src_off = g->data_start + t->offset;
+        while (left > 0) {
+            size_t n = left > chunk_sz ? chunk_sz : (size_t)left;
+            ssize_t r = pread(g->fd, buf, n, (off_t)src_off);
+            if (r != (ssize_t)n) { perror("pread embed"); exit(1); }
+            write_all(out_fd, buf, n);
+            src_off += n; left -= n;
+        }
+        free(buf);
+    } else {
+        // Convert any GGUF embedding dtype (Q4_K, Q6_K, Q8_0, BF16, F16, F32) -> IQ4_NL!
+        printf("[pack_m5] Converting token_embd.weight (ggml_type=%u) -> IQ4_NL...\n", t->ggml_type);
+        size_t src_row_bytes = ggml_row_bytes(t->ggml_type, t->dims[0]);
+        uint8_t *src_row = (uint8_t *)malloc(src_row_bytes);
+        uint8_t *dst_row = (uint8_t *)malloc(dst_row_bytes);
+        float   *tmp_f32 = (float   *)malloc((size_t)t->dims[0] * sizeof(float));
+        uint64_t src_off = g->data_start + t->offset;
+        for (uint64_t r = 0; r < t->dims[1]; ++r) {
+            ssize_t got = pread(g->fd, src_row, src_row_bytes, (off_t)(src_off + r * src_row_bytes));
+            if (got != (ssize_t)src_row_bytes) { perror("pread embed row"); exit(1); }
+            dequant_row(t->ggml_type, src_row, tmp_f32, (int64_t)t->dims[0]);
+            quantize_row_iq4_nl(tmp_f32, dst_row, (int64_t)t->dims[0]);
+            write_all(out_fd, dst_row, dst_row_bytes);
+        }
+        free(src_row);
+        free(dst_row);
+        free(tmp_f32);
     }
-    free(buf);
     close(out_fd);
     printf("[pack_m5] Wrote %s (%.2f MB, row_bytes=%llu, F_NOCACHE ready)\n",
-           out_path, (double)t->src_bytes / 1e6, (unsigned long long)hdr.row_bytes);
+           out_path, (double)total_out_bytes / 1e6, (unsigned long long)hdr.row_bytes);
 }
 
 static void pack_engram(const gguf_file_t *core_g, const char *engram_gguf_path, const char *out_path) {
@@ -803,10 +858,19 @@ static void pack_mtp_only(const gguf_file_t *g, const char *out_path, double t_s
     int *src_indices = (int *)malloc(sizeof(int) * (g->n_tensors + 4));
     uint32_t n_keep = 0;
 
-    // Count how many tensors we will include (all 30 blk.40.* tensors; experts in Q4_0 for high MTP accuracy!)
+    // Detect whether this GGUF uses blk.40.* (combined core GGUF) or blk.0.* (standalone MTP GGUF)
+    int has_blk40 = 0;
+    for (uint32_t i = 0; i < g->n_tensors; ++i) {
+        if (strncmp(g->tensors[i].name, "blk.40.", 7) == 0) { has_blk40 = 1; break; }
+    }
+    const char *mtp_pfx = has_blk40 ? "blk.40." : "blk.0.";
+    size_t mtp_pfx_len  = strlen(mtp_pfx);
+
+    // Count how many tensors we will include (all blk.40.* / blk.0.* + optional nextn.* tensors)
     uint32_t max_keep = 0;
     for (uint32_t i = 0; i < g->n_tensors; ++i) {
-        if (strncmp(g->tensors[i].name, "blk.40.", 7) == 0) max_keep++;
+        const char *nm = g->tensors[i].name;
+        if (strncmp(nm, mtp_pfx, mtp_pfx_len) == 0 || strncmp(nm, "nextn.", 6) == 0) max_keep++;
     }
     uint64_t header_bytes = sizeof(m5_core_header_t) + (uint64_t)max_keep * sizeof(m5_tensor_entry_t);
     uint64_t data_offset  = (header_bytes + 16383ULL) & ~16383ULL;
@@ -814,14 +878,20 @@ static void pack_mtp_only(const gguf_file_t *g, const char *out_path, double t_s
 
     for (uint32_t i = 0; i < g->n_tensors; ++i) {
         const gguf_tensor_t *t = &g->tensors[i];
-        if (strncmp(t->name, "blk.40.", 7) != 0) continue;
+        int is_mtp_blk = (strncmp(t->name, mtp_pfx, mtp_pfx_len) == 0);
+        int is_nextn   = (strncmp(t->name, "nextn.", 6) == 0);
+        if (!is_mtp_blk && !is_nextn) continue;
 
         // Pack single-layer blk.40 routed experts in Q4_0 (not Q2_G128!) for maximal MTP top-1 agreement!
         m5_dtype_t dt = strstr(t->name, "_exps.") ? M5_DTYPE_Q4_0 : choose_target_dtype(t->name, t->ggml_type);
         uint64_t nb = m5_tensor_nbytes(dt, t->n_elems);
 
         m5_tensor_entry_t *e = &entries[n_keep];
-        strncpy(e->name, t->name, sizeof(e->name) - 1);
+        if (is_mtp_blk && !has_blk40) {
+            snprintf(e->name, sizeof(e->name), "blk.40.%s", t->name + mtp_pfx_len);
+        } else {
+            strncpy(e->name, t->name, sizeof(e->name) - 1);
+        }
         e->dtype  = (uint32_t)dt;
         e->ndim   = t->ndim;
         for (uint32_t d = 0; d < 4; ++d) e->dims[d] = t->dims[d];
