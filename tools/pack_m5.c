@@ -27,6 +27,9 @@ enum {
     GGML_T_F32    = 0,
     GGML_T_F16    = 1,
     GGML_T_Q4_0   = 2,
+    GGML_T_Q4_1   = 3,
+    GGML_T_Q5_0   = 6,
+    GGML_T_Q5_1   = 7,
     GGML_T_Q8_0   = 8,
     GGML_T_Q4_K   = 12,
     GGML_T_Q5_K   = 13,
@@ -62,6 +65,9 @@ static size_t ggml_row_bytes(uint32_t tt, uint64_t n_elems) {
         case GGML_T_F16:    return (size_t)n_elems * 2;
         case GGML_T_BF16:   return (size_t)n_elems * 2;
         case GGML_T_Q4_0:   return (size_t)(n_elems / 32) * 18;
+        case GGML_T_Q4_1:   return (size_t)(n_elems / 32) * 20;
+        case GGML_T_Q5_0:   return (size_t)(n_elems / 32) * 22;
+        case GGML_T_Q5_1:   return (size_t)(n_elems / 32) * 24;
         case GGML_T_Q8_0:   return (size_t)(n_elems / 32) * 34;
         case GGML_T_IQ4_NL: return (size_t)(n_elems / 32) * 18;
         case GGML_T_Q4_K:   return (size_t)(n_elems / 256) * 144;
@@ -125,6 +131,57 @@ static void dequant_row(uint32_t tt, const uint8_t *src, float *dst, int64_t n) 
                 for (int j = 0; j < 16; ++j) {
                     y[j]      = d * (float)((int)(qs[j] & 0xF) - 8);
                     y[j + 16] = d * (float)((int)(qs[j] >> 4)  - 8);
+                }
+            }
+            return;
+        }
+        case GGML_T_Q4_1: {
+            int64_t nb = n / 32;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t *p = src + b * 20;
+                uint16_t dh, mh; memcpy(&dh, p, 2); memcpy(&mh, p + 2, 2);
+                float d = fp16_to_f32(dh), m = fp16_to_f32(mh);
+                const uint8_t *qs = p + 4;
+                float *y = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    y[j]      = (float)(qs[j] & 0xF) * d + m;
+                    y[j + 16] = (float)(qs[j] >> 4)  * d + m;
+                }
+            }
+            return;
+        }
+        case GGML_T_Q5_0: {
+            int64_t nb = n / 32;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t *p = src + b * 22;
+                uint16_t dh; uint32_t qh;
+                memcpy(&dh, p, 2); memcpy(&qh, p + 2, 4);
+                float d = fp16_to_f32(dh);
+                const uint8_t *qs = p + 6;
+                float *y = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    int xh0 = ((qh >> j) & 1u) << 4;
+                    int xh1 = ((qh >> (j + 16)) & 1u) << 4;
+                    y[j]      = (float)(((qs[j] & 0xF) | xh0) - 16) * d;
+                    y[j + 16] = (float)(((qs[j] >> 4)  | xh1) - 16) * d;
+                }
+            }
+            return;
+        }
+        case GGML_T_Q5_1: {
+            int64_t nb = n / 32;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t *p = src + b * 24;
+                uint16_t dh, mh; uint32_t qh;
+                memcpy(&dh, p, 2); memcpy(&mh, p + 2, 2); memcpy(&qh, p + 4, 4);
+                float d = fp16_to_f32(dh), m = fp16_to_f32(mh);
+                const uint8_t *qs = p + 8;
+                float *y = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    uint32_t xh0 = ((qh >> j) & 1u) << 4;
+                    uint32_t xh1 = ((qh >> (j + 16)) & 1u) << 4;
+                    y[j]      = (float)((qs[j] & 0xF) | xh0) * d + m;
+                    y[j + 16] = (float)((qs[j] >> 4)  | xh1) * d + m;
                 }
             }
             return;
@@ -1073,6 +1130,7 @@ int main(int argc, char **argv) {
         const gguf_tensor_t *t = &g.tensors[i];
         if (strncmp(t->name, "blk.40.", 7) == 0) continue; // drop 2B MTP block
         if (strcmp(t->name, "token_embd.weight") == 0) continue; // streamed via qwen4_embed.bin
+        if (strcmp(t->name, "per_layer_token_embd.weight") == 0) continue; // streamed via qwen4_engram.bin!
 
         m5_dtype_t dt = choose_target_dtype(t->name, t->ggml_type);
         uint64_t nb = m5_tensor_nbytes(dt, t->n_elems);

@@ -412,8 +412,9 @@ static std::string build_qwen_chatml_from_openai(NSDictionary *req, bool &think_
                     out += "\n";
                 }
             }
-            out += "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
-                   "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>";
+            out += "</tools>\n\nWhen calling a function from <tools> above, reply using this exact XML format "
+                   "(using the exact function name and parameter names from <tools>) with no extra text after </tool_call>:\n\n"
+                   "<tool_call>\n<function=TOOL_NAME>\n<parameter=PARAM_NAME>\nVALUE\n</parameter>\n</function>\n</tool_call>";
         }
         out += "<|im_end|>\n";
     }
